@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/monker490/purser/main/schemas/authorize-response.schema.json",
+  "$id": "https://raw.githubusercontent.com/hydel-ai/purser/main/schemas/authorize-response.schema.json",
   "title": "Purser Authorize Response",
   "type": "object",
   "additionalProperties": false,

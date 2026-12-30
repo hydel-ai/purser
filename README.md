@@ -2,7 +2,7 @@
 
 **Purser — an open spend-authorization protocol for AI agents.**
 
-Repository: <https://github.com/monker490/purser>
+Repository: <https://github.com/hydel-ai/purser>
 
 > Purser is **not** a payment rail, **not** custody, and **not** settlement. It is the small HTTP+JSON hold/commit protocol, Draft 2020-12 schema set, durable reference implementation (SQLite & PostgreSQL), and 22-test conformance suite that lets LLM gateways, MCP wrappers, x402/MPP proxies, and prepaid compute accounts enforce one operator-owned budget per session.
 
@@ -89,7 +89,7 @@ npm run test:export     # JSONL segment export, offline hash-chain verify, tampe
 
 Purser is named after the ship's officer responsible for managing a ship's money and accounts.
 
-**Is this related to the npm package `purser`?** No. The unscoped npm package [`purser`](https://www.npmjs.com/package/purser) is an unrelated Ethereum wallet library by Colony. This project uses `@monker490/purser`.
+**Is this related to the npm package `purser`?** No. The unscoped npm package [`purser`](https://www.npmjs.com/package/purser) is an unrelated Ethereum wallet library by Colony. This project uses `@hydel-ai/purser`.
 
 ## Legacy environment variables
 
