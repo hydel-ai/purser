@@ -17,7 +17,7 @@ export function createAnchorWriter({
     chainTarget,
     async publish({ authorizer_id, head_seq, head_hash }) {
       const record = {
-        protocol: "amf-anchor/v0.3",
+        protocol: "purser-anchor/v0.3",
         authorizer_id,
         head_seq,
         head_hash,

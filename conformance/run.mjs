@@ -553,14 +553,14 @@ try {
     // Agent caller MUST be rejected with 403 unauthorized_caller
     const agentAttempt = await fetch(`${baseUrl}/v1/refunds`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-AMF-Caller": "agent" },
+      headers: { "Content-Type": "application/json", "X-Purser-Caller": "agent" },
       body: JSON.stringify({ idempotency_key: "rf_ag_" + uid(), hold_id: a.json.hold_id, amount_minor: 400000 })
     });
     assert.equal(agentAttempt.status, 403);
     assert.equal((await agentAttempt.json()).code, "unauthorized_caller");
 
     // Operator refund in default operator_approval mode -> pending_approval (budget NOT credited yet)
-    const opHeaders = { "Content-Type": "application/json", Authorization: "Bearer amf_operator_dev_token" };
+    const opHeaders = { "Content-Type": "application/json", Authorization: "Bearer purser_operator_dev_token" };
     const r1 = await fetch(`${baseUrl}/v1/refunds`, {
       method: "POST",
       headers: opHeaders,
@@ -597,7 +597,7 @@ try {
     await autoAuth.commitHold(ah.body.hold_id, { actual_minor: 500000, settlement_ref: "ch_auto" });
     const ar = await autoAuth.recordRefund(
       { idempotency_key: "auto_r_" + uid(), hold_id: ah.body.hold_id, amount_minor: 200000 },
-      { authorization: "Bearer amf_operator_dev_token" }
+      { authorization: "Bearer purser_operator_dev_token" }
     );
     assert.equal(ar.status, 201);
     assert.equal(ar.body.credit_status, "credited");
@@ -781,7 +781,7 @@ try {
       const derivedHdr = Number(res.headers.get("x-agent-derived-max-tokens"));
       assert.ok(derivedHdr >= 1 && derivedHdr <= 165, `expected derived max_tokens <= 165, got ${derivedHdr}`);
       const body = await res.json();
-      assert.equal(body.amf_derived_max_tokens, derivedHdr);
+      assert.equal(body.purser_derived_max_tokens, derivedHdr);
 
       // Tiny grant (1 micro-USD) for large prompt -> 403 grant_too_small
       const resSmall = await fetch(`${proxyUrl}/v1/chat/completions`, {

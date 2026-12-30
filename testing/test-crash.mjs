@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { canonicalJson, sha256Hex } from "../reference/authorizer.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
-const dbFile = `/tmp/amf-crash-${crypto.randomBytes(4).toString("hex")}.sqlite`;
+const dbFile = `/tmp/purser-crash-${crypto.randomBytes(4).toString("hex")}.sqlite`;
 const port = 18795;
 const authId = "authz_crash_node";
 

@@ -1,6 +1,6 @@
-# AMF v0.1 Blind Spots — Resolved in v0.2
+# Purser v0.1 Blind Spots — Resolved in v0.2
 
-> **Status:** All 8 blind spots discovered during v0.1 simulation have been resolved in **AMF v0.2** (`SPEC.md`, Draft 2020-12 schemas, reference authorizer & OpenAI proxy), verified by **22/22 conformance tests** and **16/16 simulation scenarios** (0 `SPEC_GAP`, 0 `FAIL`).
+> **Status:** All 8 blind spots discovered during v0.1 simulation have been resolved in **Purser v0.2** (`SPEC.md`, Draft 2020-12 schemas, reference authorizer & OpenAI proxy), verified by **22/22 conformance tests** and **16/16 simulation scenarios** (0 `SPEC_GAP`, 0 `FAIL`).
 
 Findings from simulating 18 scenarios (mock paid tool, x402 seller, card merchant with refunds, hourly GPU provider, fault injection, and real OpenRouter LLM traffic). Normative `SPEC.md` was **not** silently mutated; each gap below includes simulation evidence and a concrete v0.2 proposal.
 

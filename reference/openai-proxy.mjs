@@ -107,7 +107,7 @@ export function createOpenAIProxy({
       ? Number(req.headers["x-agent-estimated-max-minor"])
       : estimateMicroUsd(body);
 
-    // 1. Authorize with AMF (fail closed on outage)
+    // 1. Authorize with Purser (fail closed on outage)
     let authRes;
     try {
       authRes = await fetch(`${authorizerUrl}/v1/authorize`, {
@@ -326,7 +326,7 @@ export function createOpenAIProxy({
         id: "chatcmpl_mock_" + crypto.randomBytes(6).toString("hex"),
         object: "chat.completion",
         model: body.model || "gpt-4o-mini",
-        amf_derived_max_tokens: derived.effectiveMaxTokens,
+        purser_derived_max_tokens: derived.effectiveMaxTokens,
         choices: [{ index: 0, message: { role: "assistant", content: "mock ok" }, finish_reason: "stop" }],
         usage: { prompt_tokens: promptTokens, completion_tokens: mockCompletionTokens, total_tokens: promptTokens + mockCompletionTokens }
       };
@@ -390,5 +390,5 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(getArg("--port", "8788"));
   const proxy = createOpenAIProxy({ authorizerUrl, upstreamUrl, mockUpstream });
   const { address } = await proxy.start(port);
-  console.log(`AMF v0.2 OpenAI proxy listening on http://${address.address}:${address.port} -> authorizer=${authorizerUrl} (mock=${mockUpstream})`);
+  console.log(`Purser v0.2 OpenAI proxy listening on http://${address.address}:${address.port} -> authorizer=${authorizerUrl} (mock=${mockUpstream})`);
 }

@@ -1,3 +1,4 @@
+import { envVar } from "./env.mjs";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -7,9 +8,9 @@ import path from "node:path";
  * Supports local directory and optional S3/R2-compatible HTTP PUT endpoint via env.
  */
 export function createReceiptExporter({
-  dir = process.env.AMF_RECEIPT_EXPORT_DIR || "",
-  s3Endpoint = process.env.AMF_RECEIPT_EXPORT_S3_ENDPOINT || "",
-  s3Bucket = process.env.AMF_RECEIPT_EXPORT_BUCKET || "",
+  dir = envVar("RECEIPT_EXPORT_DIR") || "",
+  s3Endpoint = envVar("RECEIPT_EXPORT_S3_ENDPOINT") || "",
+  s3Bucket = envVar("RECEIPT_EXPORT_BUCKET") || "",
   segmentSize = 100
 } = {}) {
   if (!dir && !s3Endpoint) return null;

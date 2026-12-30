@@ -8,14 +8,14 @@ import EmbeddedPostgres from "embedded-postgres";
 import { canonicalJson, sha256Hex } from "../reference/authorizer.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
-const dbDir = "/tmp/amf-pg-test-" + crypto.randomBytes(4).toString("hex");
+const dbDir = "/tmp/purser-pg-test-" + crypto.randomBytes(4).toString("hex");
 const port = 5441;
-const dbUrl = `postgres://amf:amf@127.0.0.1:${port}/amf_test`;
+const dbUrl = `postgres://purser:purser@127.0.0.1:${port}/purser_test`;
 
-const epg = new EmbeddedPostgres({ databaseDir: dbDir, user: "amf", password: "amf", port, persistent: false });
+const epg = new EmbeddedPostgres({ databaseDir: dbDir, user: "purser", password: "purser", port, persistent: false });
 await epg.initialise();
 await epg.start();
-await epg.createDatabase("amf_test");
+await epg.createDatabase("purser_test");
 
 function spawnAuth(authPort, authId) {
   return new Promise((resolve, reject) => {
@@ -25,7 +25,7 @@ function spawnAuth(authPort, authId) {
       "--port", String(authPort),
       "--id", authId
     ], {
-      env: { ...process.env, AMF_DATABASE_URL: dbUrl },
+      env: { ...process.env, PURSER_DATABASE_URL: dbUrl },
       stdio: ["ignore", "pipe", "pipe"]
     });
     let errBuf = "";

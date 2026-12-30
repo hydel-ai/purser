@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/monker490/agent-money-framework/main/schemas/error.schema.json",
-  "title": "AMF Error / Refusal",
+  "$id": "https://raw.githubusercontent.com/monker490/purser/main/schemas/error.schema.json",
+  "title": "Purser Error / Refusal",
   "type": "object",
   "additionalProperties": false,
   "required": [

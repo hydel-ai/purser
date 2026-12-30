@@ -1,6 +1,6 @@
 # Deployment Scenarios
 
-Ten concrete situations where the Agent Money Framework (AMF) would be deployed, grounded in the verified friction signals in [SIGNALS.md](../SIGNALS.md) and operator reports.
+Ten concrete situations where the Purser would be deployed, grounded in the verified friction signals in [SIGNALS.md](../SIGNALS.md) and operator reports.
 
 ---
 

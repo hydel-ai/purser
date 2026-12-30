@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/monker490/agent-money-framework/main/schemas/policy.schema.json",
-  "title": "AMF Policy",
-  "description": "Operator-owned spend authorization policy for Agent Money Framework v0.3.",
+  "$id": "https://raw.githubusercontent.com/monker490/purser/main/schemas/policy.schema.json",
+  "title": "Purser Policy",
+  "description": "Operator-owned spend authorization policy for Purser v0.3.",
   "type": "object",
   "additionalProperties": false,
   "required": [

@@ -1,6 +1,6 @@
-# Contributing to Agent Money Framework
+# Contributing to Purser
 
-AMF is an open v0.1 specification, schema set, and conformance suite. Contributions that tighten the protocol, catch edge cases, or add rail adapters are welcome.
+Purser is an open v0.1 specification, schema set, and conformance suite. Contributions that tighten the protocol, catch edge cases, or add rail adapters are welcome.
 
 ## Ways to help
 

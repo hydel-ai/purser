@@ -1,5 +1,5 @@
 {
-  "name": "agent-money-framework",
+  "name": "@monker490/purser",
   "version": "0.3.0",
   "private": true,
   "type": "module",
@@ -24,9 +24,9 @@
   "dependencies": {
     "pg": "^8.23.1"
   },
-  "homepage": "https://github.com/monker490/agent-money-framework",
+  "homepage": "https://github.com/monker490/purser",
   "repository": {
     "type": "git",
-    "url": "https://github.com/monker490/agent-money-framework.git"
+    "url": "https://github.com/monker490/purser.git"
   }
 }

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/monker490/agent-money-framework/main/schemas/authorize-request.schema.json",
-  "title": "AMF Authorize Request",
+  "$id": "https://raw.githubusercontent.com/monker490/purser/main/schemas/authorize-request.schema.json",
+  "title": "Purser Authorize Request",
   "type": "object",
   "additionalProperties": false,
   "required": [

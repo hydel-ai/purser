@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { envVar } from "./env.mjs";
 import http from "node:http";
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -7,7 +8,7 @@ import { createReceiptExporter } from "./receipt-export.mjs";
 import { createAnchorWriter } from "./anchor.mjs";
 
 const GENESIS_HASH = "0".repeat(64);
-const DEFAULT_OPERATOR_TOKEN = "amf_operator_dev_token";
+const DEFAULT_OPERATOR_TOKEN = "purser_operator_dev_token";
 
 export function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -61,11 +62,11 @@ function convertWithRate(amountMinor, scale, unitScale, rateNum, rateDen) {
 export function createAuthorizer({
   policy,
   dbPath = ":memory:",
-  databaseUrl = process.env.AMF_DATABASE_URL,
+  databaseUrl = envVar("DATABASE_URL"),
   authorizerId,
   operatorToken = DEFAULT_OPERATOR_TOKEN,
-  receiptExportDir = process.env.AMF_RECEIPT_EXPORT_DIR || "",
-  anchorFilePath = process.env.AMF_ANCHOR_FILE || ""
+  receiptExportDir = envVar("RECEIPT_EXPORT_DIR") || "",
+  anchorFilePath = envVar("ANCHOR_FILE") || ""
 }) {
   if (!policy || !policy.version || !policy.unit_of_account || policy.scale === undefined || !policy.defaults) {
     throw new Error("Invalid policy: missing required fields");
@@ -122,11 +123,12 @@ export function createAuthorizer({
   }
 
   function checkOperatorAuth(headers = {}) {
-    const caller = String(headers["x-amf-caller"] || "").toLowerCase();
+    const legacyCaller = String(headers["x-amf-caller"] || "").toLowerCase();
+    const caller = legacyCaller === "agent" ? "agent" : String(headers["x-purser-caller"] || legacyCaller).toLowerCase();
     if (caller === "agent") return false;
     const authHeader = String(headers["authorization"] || "");
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    const tokenHeader = String(headers["x-amf-operator-token"] || "").trim();
+    const tokenHeader = String(headers["x-purser-operator-token"] || headers["x-amf-operator-token"] || "").trim();
     const provided = bearer || tokenHeader;
     return provided.length > 0 && provided === operatorToken;
   }
@@ -1466,10 +1468,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const policyPath = getArg("--policy", "examples/policy.json");
   const port = Number(getArg("--port", "8787"));
   const dbPath = getArg("--db", ":memory:");
-  const databaseUrl = getArg("--database-url", process.env.AMF_DATABASE_URL);
+  const databaseUrl = getArg("--database-url", envVar("DATABASE_URL"));
   const authorizerId = getArg("--id", undefined);
   const policy = JSON.parse(fs.readFileSync(policyPath, "utf8"));
   const auth = createAuthorizer({ policy, dbPath, databaseUrl, authorizerId });
   const { address } = await auth.startServer(port);
-  console.log(`AMF v0.3 authorizer (${auth.authorizer_id}, storage=${auth.storage.kind}) listening on http://${address.address}:${address.port}`);
+  console.log(`Purser v0.3 authorizer (${auth.authorizer_id}, storage=${auth.storage.kind}) listening on http://${address.address}:${address.port}`);
 }

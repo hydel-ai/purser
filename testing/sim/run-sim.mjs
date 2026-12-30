@@ -163,11 +163,11 @@ try {
     // Agent attempt must be 403
     const agentRef = await fetch(`${authUrl}/v1/refunds`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-AMF-Caller": "agent" },
+      headers: { "Content-Type": "application/json", "X-Purser-Caller": "agent" },
       body: JSON.stringify({ idempotency_key: "ec10_ag_" + uid(), hold_id: a.json.hold_id, amount_minor: 400_000 })
     });
     // Operator records refund (default: pending_approval) then approves credit back to pool
-    const opHdr = { "Content-Type": "application/json", Authorization: "Bearer amf_operator_dev_token" };
+    const opHdr = { "Content-Type": "application/json", Authorization: "Bearer purser_operator_dev_token" };
     const rRec = await fetch(`${authUrl}/v1/refunds`, {
       method: "POST",
       headers: opHdr,

@@ -17,12 +17,12 @@
 
 ## v0.3 (Current — Durability, PostgreSQL, Receipt Export & Blockchain Profiles)
 - **Normative Durability & Storage:** Commit-before-grant fsync/transaction rules, crash recovery, fail-closed `ledger_unavailable`, and multi-instance row-level locking.
-- **PostgreSQL storage adapter** alongside SQLite (`AMF_DATABASE_URL`), verified with full conformance + 2-instance 50-parallel-request concurrency test (0 overspend) + `SIGKILL` crash recovery test.
+- **PostgreSQL storage adapter** alongside SQLite (`PURSER_DATABASE_URL`), verified with full conformance + 2-instance 50-parallel-request concurrency test (0 overspend) + `SIGKILL` crash recovery test.
 - **Append-only JSONL receipt export** (S3/R2-compatible layout) + standalone offline verifier (`reference/verify-receipts.mjs`).
 - **Optional profiles `+Anchoring`** (hashes-only chain head anchoring with pluggable local/mock writer) and **`+Onchain-Enforcement`** (ERC-4337/ERC-7579 stolen-key backstop + `kx402` covenant-vault composition).
 
 ## v0.4 (Next — Ecosystem Adapters & Profile Workers)
-1. **Bifrost session-budget bridge:** Integrate `x-bf-session-id <-> X-Agent-Session` so Bifrost's session guard and an external payment proxy share one AMF authorizer.
+1. **Bifrost session-budget bridge:** Integrate `x-bf-session-id <-> X-Agent-Session` so Bifrost's session guard and an external payment proxy share one Purser authorizer.
 2. **x402 & MPP egress proxy:** Intercept HTTP `402`, call `POST /v1/authorize` before signing, derive deterministic EIP-3009 nonces from `idempotency_key`, and record `delivery` on commit.
 3. **MCP tool wrapper:** Wrap paid MCP tools with automatic `authorize / commit / release`.
 4. **Postgres / Redis storage backend** for multi-replica authorizers.

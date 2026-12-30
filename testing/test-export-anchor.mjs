@@ -9,7 +9,7 @@ import { createAnchorWriter, verifyAnchor } from "../reference/anchor.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const policy = JSON.parse(fs.readFileSync(path.join(root, "examples/policy.json"), "utf8"));
-const tmpDir = `/tmp/amf-export-${crypto.randomBytes(4).toString("hex")}`;
+const tmpDir = `/tmp/purser-export-${crypto.randomBytes(4).toString("hex")}`;
 const anchorFile = path.join(tmpDir, "anchors.jsonl");
 
 try {
@@ -36,7 +36,7 @@ try {
 
   // 2. Publish +Anchoring record & verify privacy (hashes only, no PII) + verification
   const anchor = await auth.publishAnchor();
-  assert.equal(anchor.protocol, "amf-anchor/v0.3");
+  assert.equal(anchor.protocol, "purser-anchor/v0.3");
   assert.equal(anchor.authorizer_id, "authz_exp_test");
   assert.equal(anchor.head_seq, 2);
   assert.equal(anchor.payee, undefined);

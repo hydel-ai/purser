@@ -1,12 +1,12 @@
-# Agent Money Framework (AMF) — Specification v0.3
+# Purser — Specification v0.3
 
 **Status:** Draft Specification (v0.1, December 2026)  
-**Working Name:** Agent Money Framework (`agent-money-framework`)  
+**Name:** Purser (`purser`)  
 **License:** Apache-2.0
 
 ## Abstract
 
-The **Agent Money Framework (AMF)** defines an open, rail-agnostic **spend-authorization protocol** between an agent runtime or gateway (the **client**) and a policy engine (the **authorizer**) that sits in front of any spending rail. Before an agent spends money—whether on LLM tokens, paid MCP tools, x402/MPP stablecoin calls, cards, or prepaid compute top-ups—the client requests an atomic budget hold from the authorizer, executes the rail action only if granted, and then commits actual spend or releases the hold. AMF specifies the wire API, hold state machine, multi-scope budget invariant, machine-readable refusal codes, and hash-chained receipt format. **AMF is not a payment rail, not a custody or key-management system, and not a settlement protocol.** It governs authorization and accounting above whatever rails an operator already uses.
+**Purser** defines an open, rail-agnostic **spend-authorization protocol** between an agent runtime or gateway (the **client**) and a policy engine (the **authorizer**) that sits in front of any spending rail. Before an agent spends money—whether on LLM tokens, paid MCP tools, x402/MPP stablecoin calls, cards, or prepaid compute top-ups—the client requests an atomic budget hold from the authorizer, executes the rail action only if granted, and then commits actual spend or releases the hold. Purser specifies the wire API, hold state machine, multi-scope budget invariant, machine-readable refusal codes, and hash-chained receipt format. **Purser is not a payment rail, not a custody or key-management system, and not a settlement protocol.** It governs authorization and accounting above whatever rails an operator already uses.
 
 ---
 
@@ -20,7 +20,7 @@ Sections marked **(Informative)** provide non-normative guidance or ecosystem ma
 
 ## 2. Architecture & Roles
 
-AMF separates *policy ownership*, *spend decision*, *enforcement*, and *settlement* into distinct roles:
+Purser separates *policy ownership*, *spend decision*, *enforcement*, and *settlement* into distinct roles:
 
 | Role | Responsibility | Trust Boundary |
 |---|---|---|
@@ -30,7 +30,7 @@ AMF separates *policy ownership*, *spend decision*, *enforcement*, and *settleme
 | **Session** | A single bounded unit of work (run, conversation, job, task) with a stable `session_id`. | Isolation boundary for caps and breakers. |
 | **Client** | Enforcement point in front of a rail: an LLM gateway, HTTP/x402 egress proxy, MCP wrapper, or SDK. Calls the authorizer before executing spend. | Semi-trusted; enforces authorizer decisions and propagates identity headers. |
 | **Authorizer** | Policy engine and atomic ledger. Evaluates mandates, grants/refuses holds, reconciles commits/releases, and writes append-only receipts. | Trusted policy & accounting boundary. |
-| **Rail Adapter** | Downstream execution mechanism (LLM provider API, x402 facilitator, MPP endpoint, Stripe/card processor, GPU provider billing). | Out of scope for AMF; executes only after client receives a hold. |
+| **Rail Adapter** | Downstream execution mechanism (LLM provider API, x402 facilitator, MPP endpoint, Stripe/card processor, GPU provider billing). | Out of scope for Purser; executes only after client receives a hold. |
 
 ### Request Flow
 
@@ -40,7 +40,7 @@ sequenceDiagram
     participant Op as Operator
     participant Ag as Agent
     participant Cl as Client (Gateway / Proxy / MCP)
-    participant Au as Authorizer (AMF)
+    participant Au as Authorizer (Purser)
     participant Ra as Rail Adapter (LLM / x402 / Card)
 
     Op->>Au: Configure policy / mandates (out-of-band)
@@ -70,13 +70,13 @@ sequenceDiagram
 
 ## 3. Data Representation & Units
 
-**Spend is ALWAYS measured and capped in money minor units (e.g., micro-USD).** Upstream billing units such as LLM tokens, GPU seconds, or API credits are strictly provider billing details used to estimate and compute money cost; AMF intentionally has **no separate token cap**.
+**Spend is ALWAYS measured and capped in money minor units (e.g., micro-USD).** Upstream billing units such as LLM tokens, GPU seconds, or API credits are strictly provider billing details used to estimate and compute money cost; Purser intentionally has **no separate token cap**.
 
 1. **Monetary amounts** MUST be represented as non-negative **integer minor units** (`int64` / JSON integer in `[0, 2^53 - 1]`) paired with an `asset` and `scale`. Implementations MUST NOT use floating-point arithmetic for budget checks or ledger sums.
 2. **Asset identifiers (`asset`)** MUST use either:
    - An uppercase **ISO 4217** 3-letter currency code for fiat units of account (e.g., `USD`, `EUR`), or
    - A colon-delimited **asset identifier** `<SYMBOL>:<chain_namespace>:<chain_ref>` for on-chain assets (e.g., `USDC:eip155:8453` for USDC on Base mainnet, following CAIP-2 chain references).
-3. **Scale (`scale`)** is an integer in `[0, 18]` specifying decimal places per major unit: `major_value = amount_minor / 10^scale`. For `USD` and `USDC`, AMF RECOMMENDS `scale = 6` (**micro-USD**, `1 USD = 1,000,000 minor units`) so sub-cent LLM calls (e.g., `$0.000451`) and x402 micro-payments are represented without rounding loss.
+3. **Scale (`scale`)** is an integer in `[0, 18]` specifying decimal places per major unit: `major_value = amount_minor / 10^scale`. For `USD` and `USDC`, Purser RECOMMENDS `scale = 6` (**micro-USD**, `1 USD = 1,000,000 minor units`) so sub-cent LLM calls (e.g., `$0.000451`) and x402 micro-payments are represented without rounding loss.
 4. **Timestamps** MUST be RFC 3339 UTC strings with millisecond precision (e.g., `2026-12-30T22:30:00.000Z`).
 5. **Hashes** MUST be lowercase 64-character hex SHA-256 digests computed over canonical JSON (sorted object keys, no insignificant whitespace, UTF-8).
 
@@ -113,7 +113,7 @@ Atomically evaluates policy and reserves `estimated_max_minor` across all applic
 - `201 Created`: New hold created (`schemas/authorize-response.schema.json`): returns `hold_id`, `status` (`"held"`, or `"pending"` under `+Approvals`), `idempotency_key`, `session_id`, `granted_minor`, `asset`, `scale`, `expires_at`, `remaining` (map of scope -> remaining minor units after this hold), `receipt_id`, and `action_hash`.
 - `200 OK`: Idempotent replay of an identical request. Returns the original response without creating a second hold.
 - `400 Bad Request`: Malformed request, missing `session_id` (`session_required`), or invalid `estimated_max_minor` (`cost_unknown`).
-- `403 Forbidden`: Policy refusal (`schemas/error.schema.json`, §7). HTTP `402` is reserved for payment rails (x402/MPP) and MUST NOT be used for AMF refusals.
+- `403 Forbidden`: Policy refusal (`schemas/error.schema.json`, §7). HTTP `402` is reserved for payment rails (x402/MPP) and MUST NOT be used for Purser refusals.
 - `409 Conflict`: `idempotency_key` reused with a different `action_hash` (`idempotency_conflict`).
 - `503 Service Unavailable`: Policy or ledger unavailable (`ledger_unavailable`). Authorizers MUST fail closed.
 
@@ -288,15 +288,15 @@ Every refusal MUST return a JSON body conforming to `schemas/error.schema.json`.
 
 ### 8.2 Adversaries & Mitigations
 
-| Adversary | Attack / Failure Mode | AMF Mitigation |
+| Adversary | Attack / Failure Mode | Purser Mitigation |
 |---|---|---|
 | **Looping agent** | Unattended retry loop burns tokens or x402 micro-payments overnight. | Session budget cap (§6), session-scoped loop breaker (§12.1), named `do_not_retry` refusals (§7), kill switch (§4.5). |
 | **Prompt-injected agent** | Untrusted web/tool content instructs agent to pay an attacker or grant an unlimited token allowance. | Recipient allowlist & look-alike checks (§8.3), allowances counted against caps (§8.3), out-of-band approvals bound to `action_hash` (§9). |
 | **Malicious tool / payee** | Address poisoning (planted look-alike in wallet history), 402 price inflation, or non-delivery after settlement. | Never trust wallet history as an allowlist; look-alike detection; separate `delivery` tracking on receipts; deterministic intent idempotency. |
 | **Self-escalating agent** | Agent passes higher `agent_cap_minor` or reads an emailed OTP to raise its own cap. | `agent_cap_minor` can only lower (§6.5); policy mutations and approvals MUST occur on an out-of-band channel the agent cannot access (§9). |
 | **Concurrent clients / workers** | Parallel workers perform check-then-act and overshoot remaining budget. | Atomic multi-scope reservation (`BEGIN IMMEDIATE` / transactional holds, §5.2). |
-| **Compromised client (proxy/gateway)** | Malicious client omits `authorize` calls or forges `actual_minor`. | Partial mitigation only: AMF requires clients to authenticate to the authorizer, and operators SHOULD place the authorizer + rail credentials in a network boundary the agent cannot bypass. A fully compromised client holding raw rail credentials can bypass AMF. |
-| **Stolen operator key / root host compromise** | Attacker modifies policy directly or steals funding private keys. | **Explicitly out of scope.** AMF governs untrusted agents, not compromised operators. On-chain vaults or hardware custody are complementary layers. |
+| **Compromised client (proxy/gateway)** | Malicious client omits `authorize` calls or forges `actual_minor`. | Partial mitigation only: Purser requires clients to authenticate to the authorizer, and operators SHOULD place the authorizer + rail credentials in a network boundary the agent cannot bypass. A fully compromised client holding raw rail credentials can bypass Purser. |
+| **Stolen operator key / root host compromise** | Attacker modifies policy directly or steals funding private keys. | **Explicitly out of scope.** Purser governs untrusted agents, not compromised operators. On-chain vaults or hardware custody are complementary layers. |
 
 - **Stolen agent signing key (on-chain / stablecoin rails):** An attacker who exfiltrates an agent's private key can bypass the HTTP authorizer entirely and broadcast transactions directly to a blockchain. Mitigation: deploy the optional **`+Onchain-Enforcement`** profile (§12.6) using smart-contract wallets or scoped session keys (e.g., ERC-4337 + ERC-7579 spending-limit modules) as a hard on-chain backstop ceiling.
 
@@ -309,7 +309,7 @@ Every refusal MUST return a JSON body conforming to `schemas/error.schema.json`.
 ### 8.4 Privacy Considerations
 - **Minimize PII in receipts:** Receipts SHOULD use opaque identifiers (`principal_id`, `agent_id`, `session_id`) rather than raw emails, names, or prompt contents.
 - **Hash-chain vs. erasure:** Because receipts are hash-chained (`prev_hash`), deleting a middle receipt breaks chain verification. Operators subject to data-erasure rules (e.g., GDPR) SHOULD keep PII out of receipts entirely (storing only pseudonymous IDs mapped in a separate erasable table) so the receipt chain remains intact when a user mapping is deleted.
-- **Header leakage:** Clients SHOULD strip `X-Agent-*` headers before forwarding requests to external third-party providers unless the provider explicitly participates in AMF session sharing.
+- **Header leakage:** Clients SHOULD strip `X-Agent-*` headers before forwarding requests to external third-party providers unless the provider explicitly participates in Purser session sharing.
 
 ---
 
@@ -403,7 +403,7 @@ For stablecoin rails (`x402`, `mpp`, on-chain top-ups), receipts MAY include the
 
 ## 12.4 v0.2 Normative Protocol Extensions (Core)
 
-The following rules are normative in AMF **v0.2** and supersede any silence or ambiguity in v0.1:
+The following rules are normative in Purser **v0.2** and supersede any silence or ambiguity in v0.1:
 
 ### A. Late Commits After Hold Expiry (`committed_late`)
 - `POST /v1/holds/{hold_id}/commit` on a hold in state `expired` **MUST** be accepted when the request includes `settlement_ref` (a non-empty string) or a `proof` object demonstrating that money actually moved on the rail.
@@ -475,7 +475,7 @@ These safety rails apply universally to **all** job types (LLM loops, coding age
 - **Anchor record format (JSON):**
   ```json
   {
-    "protocol": "amf-anchor/v0.3",
+    "protocol": "purser-anchor/v0.3",
     "authorizer_id": "authz_primary_01",
     "head_seq": 1420,
     "head_hash": "e3b0c442...",
@@ -488,18 +488,18 @@ These safety rails apply universally to **all** job types (LLM loops, coding age
 
 ### B. Profile: `+Onchain-Enforcement` (Stolen-Key Backstop for Stablecoin / TAO Rails)
 - On blockchain rails (USDC/stablecoins, x402, TAO), an attacker who steals an agent's signing key can bypass the HTTP authorizer entirely.
-- `+Onchain-Enforcement` pairs AMF with smart-contract wallets or scoped session keys—such as **ERC-4337 smart accounts** equipped with **ERC-7579 permission / spending-limit modules** (and related covenant-vault designs such as the `kx402` covenant-vault concept on UTXO chains)—so the chain itself rejects any transaction exceeding a per-period cap or targeting a non-allowlisted recipient.
-- **Composition with the AMF Authorizer:**
-  1. The **AMF Authorizer** remains the single source of truth for **cross-rail budgets** (combining LLM API spend, paid tools, cards, prepaid GPU balances, and on-chain transfers under one session/agent/principal/org policy).
+- `+Onchain-Enforcement` pairs Purser with smart-contract wallets or scoped session keys—such as **ERC-4337 smart accounts** equipped with **ERC-7579 permission / spending-limit modules** (and related covenant-vault designs such as the `kx402` covenant-vault concept on UTXO chains)—so the chain itself rejects any transaction exceeding a per-period cap or targeting a non-allowlisted recipient.
+- **Composition with the Purser Authorizer:**
+  1. The **Purser Authorizer** remains the single source of truth for **cross-rail budgets** (combining LLM API spend, paid tools, cards, prepaid GPU balances, and on-chain transfers under one session/agent/principal/org policy).
   2. **On-chain spending limits** act as a **defense-in-depth backstop ceiling** that bounds worst-case loss even if the agent's key is stolen or the HTTP authorizer is bypassed.
-  3. Completed on-chain transactions are reconciled back into the AMF ledger via `settlement_ref` (transaction hash) on `POST /v1/holds/{id}/commit` or `POST /v1/report`, deduplicated by `idempotency_key`.
+  3. Completed on-chain transactions are reconciled back into the Purser ledger via `settlement_ref` (transaction hash) on `POST /v1/holds/{id}/commit` or `POST /v1/report`, deduplicated by `idempotency_key`.
 
 ## 13. Conformance
 
-AMF defines three conformance levels:
-1. **AMF Core:** Implements §3–§8 and §10–§11 (all 6 Core endpoints, hold state machine, atomic multi-scope budget invariant, idempotency, fail-closed, agent-cannot-raise-limit, recipient checks, refusal schema, hash-chained receipts) and passes `conformance/run.mjs`.
-2. **AMF Core + Approvals:** Passes Core plus §9 (action-bound out-of-band approvals, `pending` state, single-use expiry).
-3. **AMF Core + Treasury:** Passes Core plus §12.2 (registered top-up targets, daily draw caps, destination lock, dollar-stable floor).
+Purser defines three conformance levels:
+1. **Purser Core:** Implements §3–§8 and §10–§11 (all 6 Core endpoints, hold state machine, atomic multi-scope budget invariant, idempotency, fail-closed, agent-cannot-raise-limit, recipient checks, refusal schema, hash-chained receipts) and passes `conformance/run.mjs`.
+2. **Purser Core + Approvals:** Passes Core plus §9 (action-bound out-of-band approvals, `pending` state, single-use expiry).
+3. **Purser Core + Treasury:** Passes Core plus §12.2 (registered top-up targets, daily draw caps, destination lock, dollar-stable floor).
 
 Additional optional profiles (`+Breakers`, `+Stablecoin`) MAY be advertised alongside any level.
 
@@ -508,7 +508,7 @@ Additional optional profiles (`+Breakers`, `+Stablecoin`) MAY be advertised alon
 ## 14. Related Work & Open Questions
 
 ### Related Work (Informative)
-- **IETF `draft-xu-agent-spend-guardrails-00`** (*Bounded Mandate Envelopes and Circuit Breakers for Autonomous AI Agent Spending*, published Dec 17, 2026: https://www.ietf.org/ietf-ftp/internet-drafts/draft-xu-agent-spend-guardrails-00.html): Defines an informational JSON envelope (BME) and deterministic two-strike circuit breaker at the consumer checkout authorization layer. **How AMF differs:** AMF is a runtime **hold-and-commit wire protocol** (`authorize / commit / release / report / kill`) designed for concurrent, multi-rail, metered-plus-fixed spend (combining LLM token gateways, MCP tools, x402/MPP, and prepaid compute top-ups under one session ledger) with formal concurrency invariants, integer minor units, and a runnable conformance suite.
+- **IETF `draft-xu-agent-spend-guardrails-00`** (*Bounded Mandate Envelopes and Circuit Breakers for Autonomous AI Agent Spending*, published Dec 17, 2026: https://www.ietf.org/ietf-ftp/internet-drafts/draft-xu-agent-spend-guardrails-00.html): Defines an informational JSON envelope (BME) and deterministic two-strike circuit breaker at the consumer checkout authorization layer. **How Purser differs:** Purser is a runtime **hold-and-commit wire protocol** (`authorize / commit / release / report / kill`) designed for concurrent, multi-rail, metered-plus-fixed spend (combining LLM token gateways, MCP tools, x402/MPP, and prepaid compute top-ups under one session ledger) with formal concurrency invariants, integer minor units, and a runnable conformance suite.
 
 ### Open Questions
 1. **Cross-vendor session authentication:** Should `X-Agent-Session` carry a signed token (e.g., short-lived JWT/HMAC) when an LLM gateway and a separate payment proxy are operated by different parties?

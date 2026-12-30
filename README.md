@@ -1,10 +1,10 @@
-# Agent Money Framework (AMF) v0.3
+# Purser v0.3
 
-**An open spend-authorization protocol between an agent runtime/gateway and a policy engine ("authorizer") that sits in front of any spending rail.**
+**Purser — an open spend-authorization protocol for AI agents.**
 
-Repository: <https://github.com/monker490/agent-money-framework>
+Repository: <https://github.com/monker490/purser>
 
-> AMF is **not** a payment rail, **not** custody, and **not** settlement. It is the small HTTP+JSON hold/commit protocol, Draft 2020-12 schema set, durable reference implementation (SQLite & PostgreSQL), and 22-test conformance suite that lets LLM gateways, MCP wrappers, x402/MPP proxies, and prepaid compute accounts enforce one operator-owned budget per session.
+> Purser is **not** a payment rail, **not** custody, and **not** settlement. It is the small HTTP+JSON hold/commit protocol, Draft 2020-12 schema set, durable reference implementation (SQLite & PostgreSQL), and 22-test conformance suite that lets LLM gateways, MCP wrappers, x402/MPP proxies, and prepaid compute accounts enforce one operator-owned budget per session.
 
 ---
 
@@ -34,8 +34,8 @@ Start a durable file-backed SQLite authorizer + thin OpenAI proxy:
 
 ```bash
 # Terminal 1: durable SQLite authorizer (WAL + fsync) with optional JSONL receipt export
-AMF_RECEIPT_EXPORT_DIR=./exported-receipts \
-  node reference/authorizer.mjs --policy examples/policy.json --db ./amf.sqlite --port 8787
+PURSER_RECEIPT_EXPORT_DIR=./exported-receipts \
+  node reference/authorizer.mjs --policy examples/policy.json --db ./purser.sqlite --port 8787
 
 # Terminal 2: thin OpenAI proxy (use --mock-upstream for zero-key testing)
 node reference/openai-proxy.mjs --authorizer http://127.0.0.1:8787 --port 8788 --mock-upstream
@@ -48,15 +48,15 @@ node reference/verify-receipts.mjs ./exported-receipts
 
 ## Quickstart (PostgreSQL — Multi-Instance)
 
-Point one or more authorizer instances at the same PostgreSQL database via `AMF_DATABASE_URL`:
+Point one or more authorizer instances at the same PostgreSQL database via `PURSER_DATABASE_URL`:
 
 ```bash
 # Instance 1
-AMF_DATABASE_URL="postgres://amf:amf@127.0.0.1:5432/amf" \
+PURSER_DATABASE_URL="postgres://purser:purser@127.0.0.1:5432/purser" \
   node reference/authorizer.mjs --policy examples/policy.json --port 8787 --id authz_node_1
 
 # Instance 2 (shares budget locks via Postgres row locks; owns its own receipt chain)
-AMF_DATABASE_URL="postgres://amf:amf@127.0.0.1:5432/amf" \
+PURSER_DATABASE_URL="postgres://purser:purser@127.0.0.1:5432/purser" \
   node reference/authorizer.mjs --policy examples/policy.json --port 8788 --id authz_node_2
 ```
 
@@ -84,6 +84,16 @@ npm run test:export     # JSONL segment export, offline hash-chain verify, tampe
 | `ROADMAP.md` | Version history and next milestones. |
 
 ---
+
+## Name
+
+Purser is named after the ship's officer responsible for managing a ship's money and accounts.
+
+**Is this related to the npm package `purser`?** No. The unscoped npm package [`purser`](https://www.npmjs.com/package/purser) is an unrelated Ethereum wallet library by Colony. This project uses `@monker490/purser`.
+
+## Legacy environment variables
+
+The project was previously called Agent Money Framework (AMF). Environment variables now use the `PURSER_*` prefix, for example `PURSER_DATABASE_URL`. When a `PURSER_*` variable is unset, this version falls back to the corresponding legacy `AMF_*` variable. This fallback will be removed in the next version.
 
 ## License
 

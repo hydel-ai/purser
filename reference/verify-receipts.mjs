@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { envVar } from "./env.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -68,7 +69,7 @@ export function verifyExportDirectory(exportDir) {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const dir = process.argv[2] || process.env.AMF_RECEIPT_EXPORT_DIR;
+  const dir = process.argv[2] || envVar("RECEIPT_EXPORT_DIR");
   if (!dir) {
     console.error("Usage: node reference/verify-receipts.mjs <export-dir>");
     process.exit(1);
