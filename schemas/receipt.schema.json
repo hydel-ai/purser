@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentmoneyframework.org/schemas/v0.2/receipt.schema.json",
+  "$id": "https://raw.githubusercontent.com/monker490/agent-money-framework/main/schemas/receipt.schema.json",
   "title": "AMF Receipt",
   "description": "Append-only, hash-chained audit receipt for a spend authorization or settlement event.",
   "type": "object",

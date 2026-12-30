@@ -1,6 +1,6 @@
 {
   "name": "agent-money-framework",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Open spend-authorization protocol, JSON Schemas, Core reference implementation, and conformance suite for AI agents interacting with money.",
@@ -10,10 +10,23 @@
     "start:authorizer": "node reference/authorizer.mjs --policy examples/policy.json --port 8787",
     "start:proxy": "node reference/openai-proxy.mjs --authorizer http://127.0.0.1:8787 --port 8788",
     "test:conformance": "node conformance/run.mjs",
-    "test:all": "node schemas/validate.mjs && node conformance/run.mjs --spawn"
+    "test:all": "node schemas/validate.mjs && node conformance/run.mjs --spawn",
+    "test:postgres": "node testing/test-postgres.mjs",
+    "test:crash": "node testing/test-crash.mjs",
+    "test:export": "node testing/test-export-anchor.mjs",
+    "verify:receipts": "node reference/verify-receipts.mjs"
   },
   "devDependencies": {
     "ajv": "^8.17.1",
-    "ajv-formats": "^3.0.1"
+    "ajv-formats": "^3.0.1",
+    "embedded-postgres": "^19.0.0-beta.20"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "homepage": "https://github.com/monker490/agent-money-framework",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/monker490/agent-money-framework.git"
   }
 }

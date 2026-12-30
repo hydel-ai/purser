@@ -590,12 +590,12 @@ try {
     // Auto-crediting mode test on an isolated authorizer instance
     const autoPolicy = { ...JSON.parse(fs.readFileSync(path.join(root, "examples/policy.json"), "utf8")), refund_crediting: "auto" };
     const autoAuth = createAuthorizer({ policy: autoPolicy, authorizerId: "authz_auto_ref" });
-    const ah = autoAuth.authorize({
+    const ah = await autoAuth.authorize({
       idempotency_key: "auto_h_" + uid(), session_id: "s_auto", agent_id: "a", principal_id: "p",
       rail: "card", payee: "api.openai.com", estimated_max_minor: 500000, asset: "USD"
     });
-    autoAuth.commitHold(ah.body.hold_id, { actual_minor: 500000, settlement_ref: "ch_auto" });
-    const ar = autoAuth.recordRefund(
+    await autoAuth.commitHold(ah.body.hold_id, { actual_minor: 500000, settlement_ref: "ch_auto" });
+    const ar = await autoAuth.recordRefund(
       { idempotency_key: "auto_r_" + uid(), hold_id: ah.body.hold_id, amount_minor: 200000 },
       { authorization: "Bearer amf_operator_dev_token" }
     );
@@ -718,10 +718,10 @@ try {
     const pol = JSON.parse(fs.readFileSync(path.join(root, "examples/policy.json"), "utf8"));
     const a1 = createAuthorizer({ policy: pol, authorizerId: "authz_replica_a" });
     const a2 = createAuthorizer({ policy: pol, authorizerId: "authz_replica_b" });
-    a1.authorize({ idempotency_key: "m1", session_id: "s1", agent_id: "ag", principal_id: "pr", rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000, asset: "USD" });
-    a2.authorize({ idempotency_key: "m2", session_id: "s1", agent_id: "ag", principal_id: "pr", rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000, asset: "USD" });
-    const r1 = a1.getReceipts().body.receipts[0];
-    const r2 = a2.getReceipts().body.receipts[0];
+    await a1.authorize({ idempotency_key: "m1", session_id: "s1", agent_id: "ag", principal_id: "pr", rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000, asset: "USD" });
+    await a2.authorize({ idempotency_key: "m2", session_id: "s1", agent_id: "ag", principal_id: "pr", rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000, asset: "USD" });
+    const r1 = (await a1.getReceipts()).body.receipts[0];
+    const r2 = (await a2.getReceipts()).body.receipts[0];
     assert.equal(r1.authorizer_id, "authz_replica_a");
     assert.equal(r2.authorizer_id, "authz_replica_b");
     assert.equal(r1.seq, 1);
@@ -735,7 +735,7 @@ try {
     const pol = JSON.parse(fs.readFileSync(path.join(root, "examples/policy.json"), "utf8"));
     pol.assets.EUR = { scale: 6, rate_to_unit_numerator: 11, rate_to_unit_denominator: 10 };
     const fxAuth = createAuthorizer({ policy: pol, authorizerId: "authz_fx" });
-    const h = fxAuth.authorize({
+    const h = await fxAuth.authorize({
       idempotency_key: "fx1", session_id: "s_fx", agent_id: "ag", principal_id: "pr",
       rail: "card", payee: "api.openai.com", estimated_max_minor: 100000, asset: "EUR"
     });
@@ -744,19 +744,19 @@ try {
     assert.equal(h.body.locked_fx_rate.numerator, 11);
     // Mutate policy FX rate mid-flight -> commit MUST still use locked 11/10 rate
     pol.assets.EUR.rate_to_unit_numerator = 20;
-    const c = fxAuth.commitHold(h.body.hold_id, { actual_minor: 100000, settlement_ref: "eur_tx" });
+    const c = await fxAuth.commitHold(h.body.hold_id, { actual_minor: 100000, settlement_ref: "eur_tx" });
     assert.equal(c.status, 200);
     assert.equal(c.body.actual_minor, 110000);
 
     // Allowance revocation release
-    const al = fxAuth.authorize({
+    const al = await fxAuth.authorize({
       idempotency_key: "al1", session_id: "s_al", agent_id: "ag", principal_id: "pr",
       rail: "x402", payee: "0x1111111111111111111111111111111111111111", estimated_max_minor: 50000, asset: "USDC:eip155:8453",
       action_kind: "allowance"
     });
-    const rel = fxAuth.releaseHold(al.body.hold_id, { reason: "allowance_revoked" });
+    const rel = await fxAuth.releaseHold(al.body.hold_id, { reason: "allowance_revoked" });
     assert.equal(rel.status, 200);
-    const alRecs = fxAuth.getReceipts("s_al").body.receipts;
+    const alRecs = (await fxAuth.getReceipts("s_al")).body.receipts;
     assert.ok(alRecs.some((r) => r.decision === "allowance_released"));
   });
 

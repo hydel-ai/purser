@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentmoneyframework.org/schemas/v0.2/authorize-request.schema.json",
+  "$id": "https://raw.githubusercontent.com/monker490/agent-money-framework/main/schemas/authorize-request.schema.json",
   "title": "AMF Authorize Request",
   "type": "object",
   "additionalProperties": false,

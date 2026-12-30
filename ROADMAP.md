@@ -6,7 +6,7 @@
 - Minimal SQLite-backed Core authorizer and thin OpenAI-compatible proxy (`reference/`).
 - 12-test Core conformance suite (`conformance/run.mjs`).
 
-## v0.2 (Current — Simulation-Hardened Protocol)
+## v0.2 (Completed — Simulation-Hardened Protocol)
 - **Late commits (`committed_late`):** Expired holds with `settlement_ref` commit accurately, trip over-cap scopes, and alert operators.
 - **Operator/webhook-authenticated refunds (`POST /v1/refunds`):** `refund_crediting: "operator_approval" | "auto"` (safe default: `operator_approval`) with refund-looping guard.
 - **Universal long-job safety rails:** `POST /v1/holds/{id}/extend`, `POST /v1/holds/{id}/checkpoint`, `budget_low` / `runway_seconds` warnings (including prepaid GPU balances), and `shutdown_reserve_minor` (`warn → soft_stop → hard_stop`).
@@ -15,7 +15,13 @@
 - **LLM proxy `max_tokens` derivation** strictly from dollar grants (money-only caps, no separate token cap), normative streaming disconnect accounting, FX rate locking at `authorize`, and allowance revocation release.
 - **22-test conformance suite** (22/22 passing) + **16-scenario rail & live OpenRouter simulation harness** (16/16 passing, 0 spec gaps).
 
-## v0.3 (Next — Production Adapters & Multi-Process Store)
+## v0.3 (Current — Durability, PostgreSQL, Receipt Export & Blockchain Profiles)
+- **Normative Durability & Storage:** Commit-before-grant fsync/transaction rules, crash recovery, fail-closed `ledger_unavailable`, and multi-instance row-level locking.
+- **PostgreSQL storage adapter** alongside SQLite (`AMF_DATABASE_URL`), verified with full conformance + 2-instance 50-parallel-request concurrency test (0 overspend) + `SIGKILL` crash recovery test.
+- **Append-only JSONL receipt export** (S3/R2-compatible layout) + standalone offline verifier (`reference/verify-receipts.mjs`).
+- **Optional profiles `+Anchoring`** (hashes-only chain head anchoring with pluggable local/mock writer) and **`+Onchain-Enforcement`** (ERC-4337/ERC-7579 stolen-key backstop + `kx402` covenant-vault composition).
+
+## v0.4 (Next — Ecosystem Adapters & Profile Workers)
 1. **Bifrost session-budget bridge:** Integrate `x-bf-session-id <-> X-Agent-Session` so Bifrost's session guard and an external payment proxy share one AMF authorizer.
 2. **x402 & MPP egress proxy:** Intercept HTTP `402`, call `POST /v1/authorize` before signing, derive deterministic EIP-3009 nonces from `idempotency_key`, and record `delivery` on commit.
 3. **MCP tool wrapper:** Wrap paid MCP tools with automatic `authorize / commit / release`.

@@ -17,7 +17,7 @@
   "scale": 6,
   "mandate_id": "pol_default_dev",
   "mandate_check": "holds",
-  "policy_version": "0.2",
+  "policy_version": "0.3",
   "delivery": "not_applicable",
   "remaining_after": {
     "session": 4750000,

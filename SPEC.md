@@ -1,4 +1,4 @@
-# Agent Money Framework (AMF) — Specification v0.2
+# Agent Money Framework (AMF) — Specification v0.3
 
 **Status:** Draft Specification (v0.1, December 2026)  
 **Working Name:** Agent Money Framework (`agent-money-framework`)  
@@ -298,6 +298,8 @@ Every refusal MUST return a JSON body conforming to `schemas/error.schema.json`.
 | **Compromised client (proxy/gateway)** | Malicious client omits `authorize` calls or forges `actual_minor`. | Partial mitigation only: AMF requires clients to authenticate to the authorizer, and operators SHOULD place the authorizer + rail credentials in a network boundary the agent cannot bypass. A fully compromised client holding raw rail credentials can bypass AMF. |
 | **Stolen operator key / root host compromise** | Attacker modifies policy directly or steals funding private keys. | **Explicitly out of scope.** AMF governs untrusted agents, not compromised operators. On-chain vaults or hardware custody are complementary layers. |
 
+- **Stolen agent signing key (on-chain / stablecoin rails):** An attacker who exfiltrates an agent's private key can bypass the HTTP authorizer entirely and broadcast transactions directly to a blockchain. Mitigation: deploy the optional **`+Onchain-Enforcement`** profile (§12.6) using smart-contract wallets or scoped session keys (e.g., ERC-4337 + ERC-7579 spending-limit modules) as a hard on-chain backstop ceiling.
+
 ### 8.3 Security Considerations
 - **Fail closed:** Any missing policy, unreachable ledger, unpriced model, or unknown asset MUST result in refusal.
 - **Allowances count as committed spend:** Token approvals (`action_kind: "allowance"` or `rail: "allowance"`) MUST be counted against caps at their full approved amount until spent, revoked, or expired.
@@ -443,6 +445,54 @@ These safety rails apply universally to **all** job types (LLM loops, coding age
 2. **FX Rate Lock:** When `asset !== policy.unit_of_account`, the conversion rate (`rate_to_unit_numerator / rate_to_unit_denominator`) **MUST** be locked onto the hold at `authorize` time and reused for `commit`, `committed_late`, `checkpoint`, and `refund` on that hold.
 3. **Allowance Revocation / Expiry Release:** For `action_kind: "allowance"`, calling `POST /v1/holds/{id}/release` with `reason: "allowance_revoked"` or `"allowance_expired"` (or reaching `allowance_expires_at`) releases the hold and appends a `decision: "allowance_released"` receipt.
 4. **Streaming LLM Accounting (Normative):** Streaming LLM clients/proxies **MUST** request usage reporting where supported (e.g. `stream_options: { include_usage: true }`) and **MUST** commit a conservative fallback estimate (never `0` and never silently releasing) if any output tokens were emitted before a mid-stream disconnect or omitted usage, setting `delivery: "unknown"` when final usage was not received.
+
+
+---
+
+## 12.5 Durability, Storage & Receipt Export (Core Normative — v0.3)
+
+### A. Durability & Storage (Normative)
+1. **Commit-Before-Grant:** An authorizer **MUST** durably commit a hold, its multi-scope budget reservation, and its receipt (e.g., SQLite `WAL` + `synchronous = FULL` fsync, or a PostgreSQL transactional `COMMIT`) **before** returning `201 Created` to the caller.
+2. **Fail-Closed on Storage Failure:** If the backing store is unreachable, read-only, or a transaction fails to commit, the authorizer **MUST** refuse the request with `503 Service Unavailable` and `code: "ledger_unavailable"` (`retry: "do_not_retry"`). It **MUST NOT** fall back to an in-memory counter.
+3. **Crash Recovery:** After an unexpected process crash (e.g., `SIGKILL`) and restart against the same durable store:
+   - All previously confirmed `committed`, `committed_late`, `checkpoint_committed`, `reported`, and `refunded` records **MUST** be preserved with zero double-counting on idempotency replays.
+   - Hold leases continue running by wall-clock `expires_at`, and expired holds **MUST** be reclaimed automatically without operator intervention.
+   - Each `authorizer_id` receipt hash chain **MUST** remain unbroken across restarts.
+4. **Multi-Instance Concurrency & Isolation:** Multiple authorizer instances (multiple running copies of the referee service) **MUST** either:
+   - Share **one transactional store** (e.g., PostgreSQL) and serialize multi-scope budget checks using sorted row-level locks (`SELECT ... FOR UPDATE` in deterministic key order on scope lock rows) or `SERIALIZABLE` transaction isolation so concurrent requests across instances cannot overspend any scope; **OR**
+   - Partition budgets disjointly so no scope is ever served concurrently by two independent stores.
+
+### B. Append-Only Receipt Export (`SHOULD`)
+- Production authorizers **SHOULD** continuously export committed receipts as append-only JSONL segments to immutable object storage (S3 / Cloudflare R2-compatible) using the key layout `<prefix>/<authorizer_id>/segment-000001.jsonl`.
+- An independent auditor **MUST** be able to rebuild and cryptographically verify each `authorizer_id` hash chain (`seq`, `prev_hash`, and `sha256(canonicalJson(receipt_without_hash))`) from the exported JSONL segments alone, without live database access (see `reference/verify-receipts.mjs`).
+
+---
+
+## 12.6 Optional Profiles: `+Anchoring` & `+Onchain-Enforcement` (v0.3)
+
+### A. Profile: `+Anchoring` (Tamper-Evident Chain Heads)
+- To prove that an operator or compromised database did not rewrite historical receipts, an authorizer supporting `+Anchoring` periodically publishes the latest receipt-chain head per `authorizer_id` to a public blockchain (such as Base) or an append-only transparency log.
+- **Anchor record format (JSON):**
+  ```json
+  {
+    "protocol": "amf-anchor/v0.3",
+    "authorizer_id": "authz_primary_01",
+    "head_seq": 1420,
+    "head_hash": "e3b0c442...",
+    "ts": "2026-12-30T23:00:00.000Z",
+    "chain_target": "base:mainnet"
+  }
+  ```
+- **Privacy:** Anchor records **MUST** contain **only hashes, sequence numbers, timestamps, and `authorizer_id`**. They **MUST NOT** include payees, amounts, session IDs, principal IDs, or prompts.
+- **Verification:** Given exported receipts and an anchor record, a verifier confirms that (1) the receipt chain for `authorizer_id` is valid from `seq = 1` through `head_seq`, and (2) the receipt at `seq == head_seq` has `hash == head_hash`.
+
+### B. Profile: `+Onchain-Enforcement` (Stolen-Key Backstop for Stablecoin / TAO Rails)
+- On blockchain rails (USDC/stablecoins, x402, TAO), an attacker who steals an agent's signing key can bypass the HTTP authorizer entirely.
+- `+Onchain-Enforcement` pairs AMF with smart-contract wallets or scoped session keys—such as **ERC-4337 smart accounts** equipped with **ERC-7579 permission / spending-limit modules** (and related covenant-vault designs such as the `kx402` covenant-vault concept on UTXO chains)—so the chain itself rejects any transaction exceeding a per-period cap or targeting a non-allowlisted recipient.
+- **Composition with the AMF Authorizer:**
+  1. The **AMF Authorizer** remains the single source of truth for **cross-rail budgets** (combining LLM API spend, paid tools, cards, prepaid GPU balances, and on-chain transfers under one session/agent/principal/org policy).
+  2. **On-chain spending limits** act as a **defense-in-depth backstop ceiling** that bounds worst-case loss even if the agent's key is stolen or the HTTP authorizer is bypassed.
+  3. Completed on-chain transactions are reconciled back into the AMF ledger via `settlement_ref` (transaction hash) on `POST /v1/holds/{id}/commit` or `POST /v1/report`, deduplicated by `idempotency_key`.
 
 ## 13. Conformance
 
