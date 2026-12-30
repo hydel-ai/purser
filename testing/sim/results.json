@@ -1,0 +1,154 @@
+{
+  "total": 18,
+  "pass": 14,
+  "fail_bug": 0,
+  "fail": 0,
+  "spec_gap": 4,
+  "real_llm_usd_spent": 0.000172,
+  "results": [
+    {
+      "id": "EC-02",
+      "name": "Metered LLM overage past session cap",
+      "expected": "Commit records $6 actual (overage $2), remaining=0, next authorize refused",
+      "actual": "commit=200 overage=2000000 rem=0",
+      "outcome": "PASS",
+      "note": "Single-call overshoot is possible on metered rails when estimate << actual; spec allows it when allow_metered_overage=true"
+    },
+    {
+      "id": "EC-03",
+      "name": "Fixed-price rail overage rejected",
+      "expected": "409 overage_not_allowed",
+      "actual": "status=409 code=overage_not_allowed",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-07",
+      "name": "Retry commit after lost response",
+      "expected": "Idempotent 200 OK, committed=100k once",
+      "actual": "c1=200 c2=200 committed=100000",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-08",
+      "name": "Commit arrives after hold expired while rail actually charged",
+      "expected": "Rail charged 300k; ledger should not silently drop the $0.30 spend",
+      "actual": "rail_charged=300000 commit=409 (invalid_state_transition) ledger_committed=0",
+      "outcome": "SPEC_GAP",
+      "note": "409 invalid_state_transition leaves ledger_committed=0 even though rail charged 300k! Spec needs late-commit reconciliation or mandatory fallback to /v1/report."
+    },
+    {
+      "id": "EC-09",
+      "name": "Double reporting via commit + /v1/report with same idempotency_key",
+      "expected": "Deduplicated so committed=200k, not 400k",
+      "actual": "report_status=200 ledger_committed=200000",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-10",
+      "name": "Card purchase followed by partial refund",
+      "expected": "Way to record refund/credit adjustment on ledger",
+      "actual": "merchant_refunded=400000 authorizer_neg_report=400",
+      "outcome": "SPEC_GAP",
+      "note": "No /v1/refunds endpoint and amount_minor >= 0 rejects negative adjustments; refunded budget stays permanently burned."
+    },
+    {
+      "id": "EC-14/15",
+      "name": "Sub-agent inheritance & cross-principal hijack defense",
+      "expected": "Same-principal child blocked (403 over_per_session); cross-principal child isolated (201 on bob's own bucket)",
+      "actual": "same_princ=403(over_per_session) cross_princ=201",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-16",
+      "name": "Multi-scope atomicity (org cap tighter than session cap)",
+      "expected": "403 over_per_org and 0 held in session",
+      "actual": "status=403(over_per_org) session_held=0",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-17/18",
+      "name": "GPU hourly pod outlives hold TTL + duplicate low-balance top-up trigger",
+      "expected": "Duplicate top-up deduplicated (t1=201, t2=200 same hold); pod outliving hold has no /extend endpoint",
+      "actual": "pod_burned=12000000 bal_after_tick=3000000 topups=1 t1=201 t2=200",
+      "outcome": "SPEC_GAP",
+      "note": "Idempotent top-up worked (1 top-up), but time-based hourly pods outlive max_lease_seconds with no POST /v1/holds/{id}/extend."
+    },
+    {
+      "id": "EC-23",
+      "name": "Two independent authorizer instances produce forked seq=1 receipt chains",
+      "expected": "Single serialized ledger required; spec should require authorizer_id + shared sequence",
+      "actual": "both_seq=1/1 same_prev=true diff_hash=true",
+      "outcome": "SPEC_GAP",
+      "note": "Without authorizer_id / shared sequence store, multi-replica receipts fork at seq=1."
+    },
+    {
+      "id": "EC-24",
+      "name": "Idempotency key reused across two different sessions",
+      "expected": "409 idempotency_conflict",
+      "actual": "r1=201 r2=409(idempotency_conflict)",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-25",
+      "name": "Kill switch during in-flight hold",
+      "expected": "New authorize 403 kill_switch; in-flight hold commits cleanly (200)",
+      "actual": "nextAuth=403(kill_switch) inflightCommit=200",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-28/30",
+      "name": "x402 look-alike blocked & non-delivery after settlement recorded",
+      "expected": "lookalike -> 403 recipient_lookalike; non-delivery -> committed with delivery=not_delivered",
+      "actual": "lookalike=403(recipient_lookalike) non_delivery_commit=200",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-20",
+      "name": "Authorizer outage -> proxy fails closed with 503 ledger_unavailable",
+      "expected": "503 { code: ledger_unavailable }",
+      "actual": "status=503 err={\"error\":\"service_unavailable\",\"code\":\"ledger_unavailable\",\"retry\":\"do_not_retry",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "REAL-01",
+      "name": "Real OpenRouter non-streaming call through reference proxy",
+      "expected": "200 OK, real usage committed to authorizer",
+      "actual": "status=200 tokens=16 committed_micro=4 (~$0.000003)",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "REAL-02",
+      "name": "Real OpenRouter streaming (stream: true) through reference proxy",
+      "expected": "200 text/event-stream with final usage committed (>0)",
+      "actual": "status=200 ct=text/event-stream committed_micro=8",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "REAL-03",
+      "name": "Real OpenRouter stuck retry loop halted at cap while sibling session succeeds",
+      "expected": "Loop hits 403 over_per_session; healthy sibling session returns 200",
+      "actual": "loop_ok_calls=6 refusal=over_per_session sibling_status=200",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "REAL-04",
+      "name": "Parallel real OpenRouter sessions on one shared key",
+      "expected": "Both return 200 with independent session ledgers",
+      "actual": "sA=200 sB=200",
+      "outcome": "PASS",
+      "note": ""
+    }
+  ]
+}

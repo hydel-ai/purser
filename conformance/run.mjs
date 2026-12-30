@@ -400,6 +400,38 @@ try {
     }
   });
 
+  await test("13. cross-endpoint idempotency (commit + /v1/report never double-counts)", async () => {
+    const sid = "sess_dedup_" + uid();
+    const ik = "dedup_" + uid();
+    const a = await post("/v1/authorize", {
+      idempotency_key: ik,
+      session_id: sid,
+      agent_id: "agent_" + uid(),
+      principal_id: "princ_" + uid(),
+      rail: "tool",
+      payee: "api.openai.com",
+      estimated_max_minor: 200000,
+      asset: "USD"
+    });
+    assert.equal(a.status, 201);
+    const c = await post(`/v1/holds/${a.json.hold_id}/commit`, { actual_minor: 200000, settlement_ref: "tx_dedup" });
+    assert.equal(c.status, 200);
+    const r = await post("/v1/report", {
+      idempotency_key: ik,
+      session_id: sid,
+      agent_id: "agent_" + uid(),
+      principal_id: "princ_" + uid(),
+      rail: "tool",
+      payee: "api.openai.com",
+      actual_minor: 200000,
+      asset: "USD",
+      settlement_ref: "tx_dedup"
+    });
+    assert.equal(r.status, 200);
+    const b = await get(`/v1/sessions/${sid}/budget`);
+    assert.equal(b.json.scopes.session.committed_minor, 200000);
+  });
+
   if (proxyUrl) {
     await test("12. thin OpenAI proxy authorize/commit & Bifrost header mapping", async () => {
       const sid = "sess_proxy_" + uid();
@@ -433,6 +465,25 @@ try {
       assert.equal(res2.status, 403);
       const errJson = await res2.json();
       assert.equal(errJson.code, "kill_switch");
+    });
+
+    await test("14. proxy fails closed with 503 ledger_unavailable on authorizer outage", async () => {
+      const deadProxy = createOpenAIProxy({ authorizerUrl: "http://127.0.0.1:1", mockUpstream: true });
+      const { server: dpSrv, address: dpAddr } = await deadProxy.start(0, "127.0.0.1");
+      try {
+        const res = await fetch(`http://127.0.0.1:${dpAddr.port}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Agent-Session": "s_outage_" + uid() },
+          body: JSON.stringify({ model: "gpt-4o-mini", messages: [{ role: "user", content: "hi" }] })
+        });
+        assert.equal(res.status, 503);
+        const body = await res.json();
+        assert.ok(validateError(body), JSON.stringify(validateError.errors));
+        assert.equal(body.code, "ledger_unavailable");
+        assert.equal(res.headers.get("x-agent-decision"), "refused");
+      } finally {
+        await new Promise((r) => dpSrv.close(r));
+      }
     });
   }
 } finally {

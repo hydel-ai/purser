@@ -1123,6 +1123,29 @@ export function createAuthorizer({ policy, dbPath = ":memory:" }) {
     db.exec("BEGIN IMMEDIATE");
     try {
       expireStaleHolds(nowMs);
+      // Deduplicate against holds table too so commit + /v1/report with same idempotency_key never double-counts (EC-09)
+      const existingHold = db.prepare("SELECT * FROM holds WHERE idempotency_key = ?").get(idempotency_key);
+      if (existingHold) {
+        db.exec("COMMIT");
+        return {
+          status: 200,
+          body: {
+            report_id: existingHold.hold_id,
+            status: "recorded",
+            deduplicated: true,
+            budget_exceeded: false,
+            breached_scopes: [],
+            remaining: remainingMap(computeScopes({
+              rootSessionId: existingHold.root_session_id,
+              agentId: existingHold.agent_id,
+              principalId: existingHold.principal_id,
+              rail: existingHold.rail,
+              nowMs
+            }))
+          },
+          headers: {}
+        };
+      }
       const existing = db.prepare("SELECT * FROM reports WHERE idempotency_key = ?").get(idempotency_key);
       if (existing) {
         db.exec("COMMIT");
