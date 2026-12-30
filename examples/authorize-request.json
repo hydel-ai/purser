@@ -1,0 +1,17 @@
+{
+  "idempotency_key": "intent_01j9abc123",
+  "session_id": "sess_42",
+  "agent_id": "coding_agent_1",
+  "principal_id": "user_alice",
+  "rail": "llm",
+  "payee": "api.openai.com",
+  "estimated_max_minor": 250000,
+  "asset": "USD",
+  "scale": 6,
+  "ttl_seconds": 120,
+  "action_kind": "spend",
+  "metadata": {
+    "model": "gpt-4o-mini",
+    "max_tokens": 4096
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "error": "budget_refused",
+  "code": "over_per_session",
+  "retry": "do_not_retry",
+  "scope": "session",
+  "session_id": "sess_42",
+  "limit_minor": 5000000,
+  "remaining_minor": 120000,
+  "asset": "USD",
+  "scale": 6,
+  "receipt_id": "rcpt_000009",
+  "message": "Session budget reached (remaining 120000 micro-USD of 5000000). Do not retry this spend or split it into smaller requests."
+}

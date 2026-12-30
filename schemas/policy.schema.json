@@ -1,0 +1,346 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentmoneyframework.org/schemas/v0.1/policy.schema.json",
+  "title": "AMF Policy",
+  "description": "Operator-owned spend authorization policy for Agent Money Framework v0.1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "unit_of_account",
+    "scale",
+    "defaults"
+  ],
+  "properties": {
+    "version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "policy_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "unit_of_account": {
+      "type": "string",
+      "pattern": "^([A-Z]{3}|[A-Z0-9]+:[a-z0-9-]+:[a-zA-Z0-9._-]+)$",
+      "description": "ISO 4217 currency code (e.g. USD) or asset identifier (e.g. USDC:eip155:8453)."
+    },
+    "scale": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18,
+      "description": "Decimal places for minor units (e.g. 6 for micro-USD / USDC)."
+    },
+    "assets": {
+      "type": "object",
+      "description": "Optional asset definitions and fixed conversion rates into unit_of_account.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "scale",
+          "rate_to_unit_numerator",
+          "rate_to_unit_denominator"
+        ],
+        "properties": {
+          "scale": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18
+          },
+          "rate_to_unit_numerator": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "rate_to_unit_denominator": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "fail_closed": {
+      "type": "boolean",
+      "default": true
+    },
+    "require_session_id": {
+      "type": "boolean",
+      "default": true
+    },
+    "allow_metered_overage": {
+      "type": "boolean",
+      "default": true
+    },
+    "defaults": {
+      "$ref": "#/$defs/scopeLimits"
+    },
+    "org": {
+      "$ref": "#/$defs/scopeLimits"
+    },
+    "principals": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/scopeLimits"
+      }
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/scopeLimits"
+      }
+    },
+    "rails": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/scopeLimits"
+      }
+    },
+    "reservations": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default_lease_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "default": 300
+        },
+        "max_lease_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400,
+          "default": 900
+        },
+        "unknown_cost": {
+          "enum": [
+            "refuse",
+            "default_estimate"
+          ],
+          "default": "refuse"
+        },
+        "default_estimate_minor": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "recipients": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "allowlist",
+            "allowlist_or_ask",
+            "open_with_checks"
+          ],
+          "default": "allowlist"
+        },
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "deny": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "lookalike_check": {
+          "type": "boolean",
+          "default": true
+        },
+        "trust_history": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "approvals": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "auto_under_minor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ask_on_new_recipient": {
+          "type": "boolean",
+          "default": true
+        },
+        "ask_on_anomaly": {
+          "type": "boolean",
+          "default": true
+        },
+        "ask_on_open_ended_commitment": {
+          "type": "boolean",
+          "default": true
+        },
+        "expires_seconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 86400,
+          "default": 600
+        }
+      }
+    },
+    "breakers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scope": {
+          "const": "session"
+        },
+        "identical_call_threshold": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "velocity_minor_per_minute": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "mode": {
+          "enum": [
+            "observe",
+            "warn",
+            "block"
+          ],
+          "default": "block"
+        }
+      }
+    },
+    "treasury": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "reserve_floor_stable_minor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_draw_per_day_minor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "on_insufficient_reserve": {
+          "enum": [
+            "refuse_and_alert",
+            "alert_only"
+          ],
+          "default": "refuse_and_alert"
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "rail_account",
+              "low_threshold_minor",
+              "topup_amount_minor"
+            ],
+            "properties": {
+              "rail_account": {
+                "type": "string",
+                "minLength": 1
+              },
+              "funding_path": {
+                "enum": [
+                  "provider_auto_pay",
+                  "onchain_transfer",
+                  "mpp_credits"
+                ]
+              },
+              "low_threshold_minor": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "topup_amount_minor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "max_topup_per_day_minor": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "max_balance_minor": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "kill_switch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "all": {
+          "type": "boolean",
+          "default": false
+        },
+        "paused_sessions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paused_agents": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "paused_principals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "scopeLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "per_payment_minor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "per_session_minor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "per_day_minor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "per_month_minor": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "period_window": {
+          "enum": [
+            "rolling",
+            "calendar"
+          ],
+          "default": "rolling"
+        },
+        "count_outstanding_allowances": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  }
+}

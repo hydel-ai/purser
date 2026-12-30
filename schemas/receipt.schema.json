@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentmoneyframework.org/schemas/v0.1/receipt.schema.json",
+  "title": "AMF Receipt",
+  "description": "Append-only, hash-chained audit receipt for a spend authorization or settlement event.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "receipt_id",
+    "seq",
+    "ts",
+    "decision",
+    "session_id",
+    "agent_id",
+    "principal_id",
+    "rail",
+    "amount_minor",
+    "asset",
+    "scale",
+    "policy_version",
+    "prev_hash",
+    "hash"
+  ],
+  "properties": {
+    "receipt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "decision": {
+      "enum": [
+        "held",
+        "committed",
+        "released",
+        "expired",
+        "voided",
+        "reported",
+        "refused",
+        "approval_requested",
+        "approved",
+        "denied",
+        "killed",
+        "resumed",
+        "topup"
+      ]
+    },
+    "code": {
+      "type": "string"
+    },
+    "hold_id": {
+      "type": "string"
+    },
+    "idempotency_key": {
+      "type": "string"
+    },
+    "action_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "parent_session_id": {
+      "type": "string"
+    },
+    "agent_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "principal_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "rail": {
+      "enum": [
+        "llm",
+        "tool",
+        "x402",
+        "mpp",
+        "card",
+        "prepaid_topup",
+        "allowance",
+        "treasury"
+      ]
+    },
+    "payee": {
+      "type": "string"
+    },
+    "payee_check": {
+      "enum": [
+        "allowlisted",
+        "verified",
+        "unknown",
+        "lookalike",
+        "denied",
+        "not_applicable"
+      ]
+    },
+    "amount_minor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "overage_minor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "asset": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scale": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18
+    },
+    "mandate_id": {
+      "type": "string"
+    },
+    "mandate_check": {
+      "enum": [
+        "holds",
+        "fails",
+        "unverified"
+      ]
+    },
+    "policy_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "settlement_ref": {
+      "type": "string"
+    },
+    "delivery": {
+      "enum": [
+        "delivered",
+        "not_delivered",
+        "unknown",
+        "not_applicable"
+      ]
+    },
+    "remaining_after": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "approval_id",
+        "approved_by",
+        "bound_action_hash",
+        "expires_at"
+      ],
+      "properties": {
+        "approval_id": {
+          "type": "string"
+        },
+        "approved_by": {
+          "type": "string"
+        },
+        "bound_action_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "stablecoin": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional metadata for stablecoin payments (Profile: +Stablecoin).",
+      "properties": {
+        "asset": {
+          "type": "string"
+        },
+        "issuer": {
+          "type": "string"
+        },
+        "issuer_jurisdiction": {
+          "type": "string"
+        },
+        "chain": {
+          "type": "string"
+        },
+        "tx_hash": {
+          "type": "string"
+        },
+        "compliance_note": {
+          "type": "string"
+        }
+      }
+    },
+    "prev_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "receipt_id": "rcpt_000001",
+  "seq": 1,
+  "ts": "2026-12-30T22:28:00.000Z",
+  "decision": "held",
+  "hold_id": "hold_01j9xyz789",
+  "idempotency_key": "intent_01j9abc123",
+  "action_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "session_id": "sess_42",
+  "agent_id": "coding_agent_1",
+  "principal_id": "user_alice",
+  "rail": "llm",
+  "payee": "api.openai.com",
+  "payee_check": "allowlisted",
+  "amount_minor": 250000,
+  "asset": "USD",
+  "scale": 6,
+  "mandate_id": "pol_default_dev",
+  "mandate_check": "holds",
+  "policy_version": "0.1",
+  "delivery": "not_applicable",
+  "remaining_after": {
+    "session": 4750000,
+    "agent_day": 9750000,
+    "principal_day": 19750000,
+    "org_month": 89750000
+  },
+  "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}

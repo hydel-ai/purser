@@ -1,0 +1,18 @@
+{
+  "hold_id": "hold_01j9xyz789",
+  "status": "held",
+  "idempotency_key": "intent_01j9abc123",
+  "session_id": "sess_42",
+  "granted_minor": 250000,
+  "asset": "USD",
+  "scale": 6,
+  "expires_at": "2026-12-30T22:30:00.000Z",
+  "remaining": {
+    "session": 4750000,
+    "agent_day": 9750000,
+    "principal_day": 19750000,
+    "org_month": 89750000
+  },
+  "receipt_id": "rcpt_000001",
+  "action_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
