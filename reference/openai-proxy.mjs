@@ -2,58 +2,86 @@
 import http from "node:http";
 import crypto from "node:crypto";
 
-// Prices in micro-USD (10^-6 USD) per 1M tokens
-const MODEL_PRICES_PER_M = {
+// Prices in micro-USD (10^-6 USD) per 1M tokens.
+// Spend is ALWAYS measured in money minor units; tokens are only an upstream billing detail.
+export const MODEL_PRICES_PER_M = {
   "gpt-4o-mini": { input: 150000, output: 600000 },
   "gpt-4o": { input: 2500000, output: 10000000 },
   "claude-sonnet": { input: 3000000, output: 15000000 },
   default: { input: 1000000, output: 3000000 }
 };
 
-function lookupPrices(model) {
+export function lookupPrices(model) {
   if (!model) return MODEL_PRICES_PER_M.default;
   if (MODEL_PRICES_PER_M[model]) return MODEL_PRICES_PER_M[model];
   const bare = model.includes("/") ? model.split("/").slice(1).join("/") : model;
   return MODEL_PRICES_PER_M[bare] || MODEL_PRICES_PER_M.default;
 }
 
-function estimateMaxMicroUsd(body) {
-  const prices = lookupPrices(body.model);
-  const promptChars = JSON.stringify(body.messages || "").length;
-  const estPromptTokens = Math.max(16, Math.ceil(promptChars / 3.5));
-  const maxOutTokens = Number.isInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : 1024;
-  const inCost = Math.ceil((estPromptTokens * prices.input) / 1_000_000);
-  const outCost = Math.ceil((maxOutTokens * prices.output) / 1_000_000);
-  return Math.max(1, inCost + outCost);
+export function estimatePromptTokens(body) {
+  const promptChars = JSON.stringify(body.messages || []).length;
+  return Math.max(1, Math.ceil(promptChars / 4));
 }
 
-function actualMicroUsd(model, usage, fallbackOutChars = 0, promptChars = 0) {
-  // Prefer provider-reported exact USD cost if present (e.g., OpenRouter usage.cost)
-  if (typeof usage?.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) {
-    return Math.ceil(usage.cost * 1_000_000);
+export function estimateMicroUsd(body) {
+  const prices = lookupPrices(body.model);
+  const estPromptTokens = estimatePromptTokens(body);
+  const maxOut = Number.isInteger(body.max_tokens)
+    ? body.max_tokens
+    : Number.isInteger(body.max_completion_tokens)
+      ? body.max_completion_tokens
+      : 1024;
+  return Math.max(
+    1,
+    Math.ceil((estPromptTokens * prices.input + maxOut * prices.output) / 1_000_000)
+  );
+}
+
+/**
+ * Derive an upstream max_tokens ceiling strictly from the granted dollar amount
+ * and model prices, so a single LLM call cannot meaningfully exceed its grant.
+ */
+export function deriveMaxTokens({ model, promptTokens, grantedMinor, requestedMaxTokens }) {
+  const prices = lookupPrices(model);
+  const inputCost = Math.ceil((promptTokens * prices.input) / 1_000_000);
+  const remainingForOutput = grantedMinor - inputCost;
+  if (remainingForOutput <= 0) {
+    return { ok: false, derivedMaxTokens: 0, inputCost };
+  }
+  const derivedMaxTokens = Math.floor((remainingForOutput * 1_000_000) / prices.output);
+  if (derivedMaxTokens < 1) {
+    return { ok: false, derivedMaxTokens: 0, inputCost };
+  }
+  const effectiveMaxTokens = Number.isInteger(requestedMaxTokens) && requestedMaxTokens > 0
+    ? Math.min(requestedMaxTokens, derivedMaxTokens)
+    : derivedMaxTokens;
+  return { ok: true, derivedMaxTokens, effectiveMaxTokens, inputCost };
+}
+
+export function actualMicroUsd(model, usage, fallbackOutputChars = 0, fallbackPromptChars = 0) {
+  if (usage && typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) {
+    return Math.max(1, Math.ceil(usage.cost * 1_000_000));
   }
   const prices = lookupPrices(model);
-  if (usage && (usage.prompt_tokens || usage.completion_tokens)) {
-    const promptTokens = Number(usage.prompt_tokens || 0);
-    const completionTokens = Number(usage.completion_tokens || 0);
-    return Math.max(1, Math.ceil((promptTokens * prices.input + completionTokens * prices.output) / 1_000_000));
-  }
-  // Conservative fallback if stream was cancelled or upstream omitted usage
-  const estIn = Math.max(1, Math.ceil(promptChars / 3.5));
-  const estOut = Math.max(1, Math.ceil(fallbackOutChars / 3.5));
-  return Math.max(1, Math.ceil((estIn * prices.input + estOut * prices.output) / 1_000_000));
+  const pt = usage?.prompt_tokens ?? Math.ceil(fallbackPromptChars / 4);
+  const ct = usage?.completion_tokens ?? Math.ceil(fallbackOutputChars / 4);
+  return Math.max(1, Math.ceil((pt * prices.input + ct * prices.output) / 1_000_000));
 }
 
-export function createOpenAIProxy({ authorizerUrl, upstreamUrl, mockUpstream = false }) {
+export function createOpenAIProxy({
+  authorizerUrl = "http://127.0.0.1:8787",
+  upstreamUrl = "https://api.openai.com",
+  upstreamApiKey = "",
+  mockUpstream = false
+}) {
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-    if (req.method === "GET" && url.pathname === "/health") {
+    if (req.method === "GET" && req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ status: "ok", authorizerUrl, mockUpstream }));
+      return res.end(JSON.stringify({ status: "ok", authorizer: authorizerUrl, mockUpstream, version: "0.2" }));
     }
-    if (req.method !== "POST" || url.pathname !== "/v1/chat/completions") {
+    if (req.method !== "POST" || !req.url.startsWith("/v1/chat/completions")) {
       res.writeHead(404, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ error: "only POST /v1/chat/completions is supported in this thin reference proxy" }));
+      return res.end(JSON.stringify({ error: "not_found" }));
     }
 
     const chunks = [];
@@ -63,214 +91,281 @@ export function createOpenAIProxy({ authorizerUrl, upstreamUrl, mockUpstream = f
       body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ error: "invalid JSON" }));
+      return res.end(JSON.stringify({ error: "invalid_json" }));
     }
 
-    const sessionId = req.headers["x-agent-session"] || req.headers["x-bf-session-id"];
-    const agentId = req.headers["x-agent-id"] || "openai_proxy_agent";
-    const principalId = req.headers["x-agent-principal"] || "default_principal";
-    const idemKey = req.headers["x-agent-intent"] || req.headers["idempotency-key"] || "llm_" + crypto.randomUUID();
-    const promptChars = JSON.stringify(body.messages || "").length;
-    const estimatedMax = estimateMaxMicroUsd(body);
+    const sessionId = req.headers["x-agent-session"] || req.headers["x-bf-session-id"] || req.headers["x-bf-vk"] || "";
+    const parentSessionId = req.headers["x-agent-parent-session"] || undefined;
+    const agentId = req.headers["x-agent-id"] || "openai-proxy-client";
+    const principalId = req.headers["x-agent-principal"] || "default-principal";
+    const purpose = req.headers["x-agent-purpose"] || "work";
+    const idemKey = req.headers["idempotency-key"] || "px_" + crypto.randomBytes(10).toString("hex");
+    const promptChars = JSON.stringify(body.messages || []).length;
+    const promptTokens = estimatePromptTokens(body);
 
-    // Fail closed with 503 ledger_unavailable if authorizer is unreachable (EC-20)
+    const estimatedMax = req.headers["x-agent-estimated-max-minor"]
+      ? Number(req.headers["x-agent-estimated-max-minor"])
+      : estimateMicroUsd(body);
+
+    // 1. Authorize with AMF (fail closed on outage)
     let authRes;
-    let authJson;
     try {
       authRes = await fetch(`${authorizerUrl}/v1/authorize`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey },
         body: JSON.stringify({
           idempotency_key: idemKey,
-          session_id: sessionId,
+          session_id: sessionId || undefined,
+          parent_session_id: parentSessionId,
           agent_id: agentId,
           principal_id: principalId,
           rail: "llm",
-          payee: mockUpstream ? "api.openai.com" : new URL(upstreamUrl).hostname,
+          payee: new URL(upstreamUrl).hostname,
           estimated_max_minor: estimatedMax,
           asset: "USD",
           scale: 6,
+          purpose,
           metadata: { model: body.model || "default", stream: Boolean(body.stream) }
         })
       });
-      authJson = await authRes.json();
     } catch {
-      const errBody = {
+      res.writeHead(503, {
+        "Content-Type": "application/json",
+        "X-Agent-Decision": "refused",
+        "X-Agent-Budget-Scope": "system"
+      });
+      return res.end(JSON.stringify({
         error: "service_unavailable",
         code: "ledger_unavailable",
         retry: "do_not_retry",
         scope: "system",
-        ...(sessionId ? { session_id: sessionId } : {}),
-        message: "Spend authorizer unreachable; failing closed."
-      };
-      res.writeHead(503, {
-        "Content-Type": "application/json",
-        "X-Agent-Decision": "refused",
-        "X-Agent-Refusal-Code": "ledger_unavailable",
-        "X-Agent-Retry": "do_not_retry"
-      });
-      return res.end(JSON.stringify(errBody));
+        asset: "USD",
+        scale: 6,
+        message: "Authorizer unreachable; failing closed."
+      }));
     }
 
+    const authJson = await authRes.json();
     if (!authRes.ok) {
-      res.writeHead(authRes.status, {
+      const forwardHeaders = {
         "Content-Type": "application/json",
         "X-Agent-Decision": "refused",
-        ...(authJson.code ? { "X-Agent-Refusal-Code": authJson.code } : {}),
-        ...(authJson.retry ? { "X-Agent-Retry": authJson.retry } : {}),
         ...(authJson.receipt_id ? { "X-Agent-Receipt": authJson.receipt_id } : {})
-      });
+      };
+      for (const h of ["x-agent-budget-remaining", "x-agent-budget-scope", "x-agent-budget-state", "x-agent-budget-low", "x-agent-runway-seconds"]) {
+        if (authRes.headers.get(h)) forwardHeaders[h] = authRes.headers.get(h);
+      }
+      res.writeHead(authRes.status, forwardHeaders);
       return res.end(JSON.stringify(authJson));
     }
 
     const holdId = authJson.hold_id;
+    const grantedMinor = authJson.granted_minor;
 
-    // Streaming SSE path (EC-04 / EC-05)
-    if (body.stream && !mockUpstream) {
-      const fwdBody = { ...body, stream_options: { ...(body.stream_options || {}), include_usage: true } };
-      const fwdHeaders = { "Content-Type": "application/json" };
-      if (req.headers.authorization) fwdHeaders.Authorization = req.headers.authorization;
+    // 2. Normative v0.2: derive max_tokens strictly from granted dollar amount & model price
+    const requestedMax = Number.isInteger(body.max_tokens)
+      ? body.max_tokens
+      : Number.isInteger(body.max_completion_tokens)
+        ? body.max_completion_tokens
+        : undefined;
+    const derived = deriveMaxTokens({
+      model: body.model || "default",
+      promptTokens,
+      grantedMinor,
+      requestedMaxTokens: requestedMax
+    });
+
+    if (!derived.ok) {
+      try {
+        await fetch(`${authorizerUrl}/v1/holds/${holdId}/release`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason: "grant_too_small" })
+        });
+      } catch {}
+      res.writeHead(403, { "Content-Type": "application/json", "X-Agent-Decision": "refused" });
+      return res.end(JSON.stringify({
+        error: "budget_refused",
+        code: "grant_too_small",
+        retry: "do_not_retry",
+        scope: "payment",
+        session_id: sessionId || undefined,
+        limit_minor: grantedMinor,
+        asset: "USD",
+        scale: 6,
+        message: `Granted ${grantedMinor} micro-USD cannot cover estimated input cost (${derived.inputCost}) plus 1 output token.`
+      }));
+    }
+
+    const upstreamPayload = { ...body };
+    if ("max_completion_tokens" in upstreamPayload) {
+      upstreamPayload.max_completion_tokens = derived.effectiveMaxTokens;
+    } else {
+      upstreamPayload.max_tokens = derived.effectiveMaxTokens;
+    }
+
+    const releaseOnError = async (reason) => {
+      try {
+        await fetch(`${authorizerUrl}/v1/holds/${holdId}/release`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason })
+        });
+      } catch {}
+    };
+
+    const commitActual = async (actual, settlementRef, delivery = "delivered") => {
+      const cRes = await fetch(`${authorizerUrl}/v1/holds/${holdId}/commit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actual_minor: actual, settlement_ref: settlementRef, delivery })
+      });
+      const cJson = await cRes.json();
+      return { cRes, cJson };
+    };
+
+    const copyBudgetHeaders = (srcHeaders, target) => {
+      for (const [k, outName] of [
+        ["x-agent-budget-remaining", "X-Agent-Budget-Remaining"],
+        ["x-agent-budget-scope", "X-Agent-Budget-Scope"],
+        ["x-agent-budget-state", "X-Agent-Budget-State"],
+        ["x-agent-budget-low", "X-Agent-Budget-Low"],
+        ["x-agent-runway-seconds", "X-Agent-Runway-Seconds"]
+      ]) {
+        const v = srcHeaders.get(k);
+        if (v) target[outName] = v;
+      }
+    };
+
+    // 3a. Streaming SSE path (normative v0.2: request usage + conservative disconnect commit)
+    if (body.stream === true && !mockUpstream) {
+      const authHeader = req.headers["authorization"] || (upstreamApiKey ? `Bearer ${upstreamApiKey}` : "");
+      upstreamPayload.stream_options = { ...(upstreamPayload.stream_options || {}), include_usage: true };
 
       let up;
       try {
-        up = await fetch(`${upstreamUrl}/v1/chat/completions`, {
+        up = await fetch(`${upstreamUrl.replace(/\/$/, "")}/v1/chat/completions`, {
           method: "POST",
-          headers: fwdHeaders,
-          body: JSON.stringify(fwdBody)
+          headers: {
+            "Content-Type": "application/json",
+            ...(authHeader ? { Authorization: authHeader } : {})
+          },
+          body: JSON.stringify(upstreamPayload)
         });
-      } catch (err) {
-        await fetch(`${authorizerUrl}/v1/holds/${holdId}/release`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reason: "upstream_network_error" })
-        }).catch(() => {});
+      } catch {
+        await releaseOnError("upstream_network_error");
         res.writeHead(502, { "Content-Type": "application/json" });
-        return res.end(JSON.stringify({ error: "upstream_error", message: String(err) }));
+        return res.end(JSON.stringify({ error: "upstream_network_error" }));
       }
 
-      if (!up.ok) {
+      if (!up.ok || !up.body) {
         const errText = await up.text();
-        await fetch(`${authorizerUrl}/v1/holds/${holdId}/release`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reason: `upstream_http_${up.status}` })
-        }).catch(() => {});
-        res.writeHead(up.status, { "Content-Type": up.headers.get("content-type") || "application/json" });
+        await releaseOnError(`upstream_http_${up.status}`);
+        res.writeHead(up.status, { "Content-Type": "application/json" });
         return res.end(errText);
       }
 
-      res.writeHead(200, {
-        "Content-Type": up.headers.get("content-type") || "text/event-stream",
+      const sseHeaders = {
+        "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
-        "X-Agent-Decision": "allowed"
-      });
+        "X-Agent-Decision": "allowed",
+        "X-Agent-Hold-Id": holdId,
+        "X-Agent-Derived-Max-Tokens": String(derived.effectiveMaxTokens),
+        ...(authJson.receipt_id ? { "X-Agent-Receipt": authJson.receipt_id } : {})
+      };
+      copyBudgetHeaders(authRes.headers, sseHeaders);
+      res.writeHead(200, sseHeaders);
 
-      let finalUsage = null;
-      let completionId = null;
-      let outChars = 0;
+      let lastUsage = null;
+      let settlementId = `stream_${holdId}`;
+      let outputChars = 0;
+      let clientClosed = false;
+      req.on("close", () => { clientClosed = true; });
+
+      const decoder = new TextDecoder();
       let buf = "";
-
       try {
         for await (const chunk of up.body) {
-          const str = Buffer.from(chunk).toString("utf8");
-          if (!res.writableEnded) res.write(chunk);
-          buf += str;
+          const text = decoder.decode(chunk, { stream: true });
+          if (!clientClosed) res.write(text);
+          buf += text;
           const lines = buf.split("\n");
           buf = lines.pop() || "";
           for (const line of lines) {
-            if (!line.startsWith("data:")) continue;
-            const data = line.slice(5).trim();
-            if (!data || data === "[DONE]") continue;
+            const trimmed = line.trim();
+            if (!trimmed.startsWith("data:")) continue;
+            const payload = trimmed.slice(5).trim();
+            if (!payload || payload === "[DONE]") continue;
             try {
-              const parsed = JSON.parse(data);
-              if (parsed.id && !completionId) completionId = parsed.id;
-              if (parsed.usage) finalUsage = parsed.usage;
-              const delta = parsed.choices?.[0]?.delta?.content;
-              if (typeof delta === "string") outChars += delta.length;
+              const evt = JSON.parse(payload);
+              if (evt.id) settlementId = evt.id;
+              if (evt.usage) lastUsage = evt.usage;
+              const delta = evt.choices?.[0]?.delta?.content;
+              if (typeof delta === "string") outputChars += delta.length;
             } catch {}
           }
         }
-      } finally {
-        if (!res.writableEnded) res.end();
-        const actual = actualMicroUsd(body.model, finalUsage, outChars, promptChars);
-        await fetch(`${authorizerUrl}/v1/holds/${holdId}/commit`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            actual_minor: actual,
-            settlement_ref: completionId || undefined,
-            delivery: finalUsage ? "delivered" : "unknown"
-          })
-        }).catch(() => {});
+      } catch {
+        // Upstream or client disconnect mid-stream; still commit conservatively below
       }
+
+      if (!clientClosed) res.end();
+      const gotFinalUsage = Boolean(lastUsage);
+      const actual = actualMicroUsd(body.model || "default", lastUsage, outputChars, promptChars);
+      try {
+        await commitActual(actual, settlementId, gotFinalUsage ? "delivered" : "unknown");
+      } catch {}
       return;
     }
 
-    // Non-streaming path
-    let upstreamStatus = 200;
+    // 3b. Non-streaming path
     let upstreamBody;
-
-    try {
-      if (mockUpstream) {
-        upstreamBody = {
-          id: "chatcmpl_" + crypto.randomUUID().slice(0, 12),
-          object: "chat.completion",
-          model: body.model || "gpt-4o-mini",
-          choices: [{ index: 0, message: { role: "assistant", content: "mock ok" }, finish_reason: "stop" }],
-          usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 }
-        };
-      } else {
-        const fwdHeaders = { "Content-Type": "application/json" };
-        if (req.headers.authorization) fwdHeaders.Authorization = req.headers.authorization;
-        const up = await fetch(`${upstreamUrl}/v1/chat/completions`, {
+    if (mockUpstream) {
+      const mockCompletionTokens = Math.min(200, derived.effectiveMaxTokens);
+      upstreamBody = {
+        id: "chatcmpl_mock_" + crypto.randomBytes(6).toString("hex"),
+        object: "chat.completion",
+        model: body.model || "gpt-4o-mini",
+        amf_derived_max_tokens: derived.effectiveMaxTokens,
+        choices: [{ index: 0, message: { role: "assistant", content: "mock ok" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: promptTokens, completion_tokens: mockCompletionTokens, total_tokens: promptTokens + mockCompletionTokens }
+      };
+    } else {
+      const authHeader = req.headers["authorization"] || (upstreamApiKey ? `Bearer ${upstreamApiKey}` : "");
+      let up;
+      try {
+        up = await fetch(`${upstreamUrl.replace(/\/$/, "")}/v1/chat/completions`, {
           method: "POST",
-          headers: fwdHeaders,
-          body: JSON.stringify(body)
+          headers: {
+            "Content-Type": "application/json",
+            ...(authHeader ? { Authorization: authHeader } : {})
+          },
+          body: JSON.stringify(upstreamPayload)
         });
-        upstreamStatus = up.status;
-        upstreamBody = await up.json();
+      } catch {
+        await releaseOnError("upstream_network_error");
+        res.writeHead(502, { "Content-Type": "application/json" });
+        return res.end(JSON.stringify({ error: "upstream_network_error" }));
       }
-    } catch (err) {
-      await fetch(`${authorizerUrl}/v1/holds/${holdId}/release`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason: "upstream_network_error" })
-      }).catch(() => {});
-      res.writeHead(502, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ error: "upstream_error", message: String(err) }));
-    }
-
-    if (upstreamStatus >= 400) {
-      await fetch(`${authorizerUrl}/v1/holds/${holdId}/release`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reason: `upstream_http_${upstreamStatus}` })
-      }).catch(() => {});
-      res.writeHead(upstreamStatus, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify(upstreamBody));
+      if (!up.ok) {
+        const errText = await up.text();
+        await releaseOnError(`upstream_http_${up.status}`);
+        res.writeHead(up.status, { "Content-Type": "application/json" });
+        return res.end(errText);
+      }
+      upstreamBody = await up.json();
     }
 
     const actual = actualMicroUsd(body.model || "default", upstreamBody.usage, 0, promptChars);
-    const commitRes = await fetch(`${authorizerUrl}/v1/holds/${holdId}/commit`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        actual_minor: actual,
-        settlement_ref: upstreamBody.id,
-        delivery: "delivered"
-      })
-    });
-    const commitJson = await commitRes.json();
+    const { cRes, cJson } = await commitActual(actual, upstreamBody.id, "delivered");
 
     const outHeaders = {
       "Content-Type": "application/json",
       "X-Agent-Decision": "allowed",
-      ...(commitJson.receipt_id ? { "X-Agent-Receipt": commitJson.receipt_id } : {})
+      "X-Agent-Derived-Max-Tokens": String(derived.effectiveMaxTokens),
+      ...(cJson.receipt_id ? { "X-Agent-Receipt": cJson.receipt_id } : {})
     };
-    const remHeader = commitRes.headers.get("x-agent-budget-remaining");
-    const scopeHeader = commitRes.headers.get("x-agent-budget-scope");
-    if (remHeader) outHeaders["X-Agent-Budget-Remaining"] = remHeader;
-    if (scopeHeader) outHeaders["X-Agent-Budget-Scope"] = scopeHeader;
+    copyBudgetHeaders(cRes.headers, outHeaders);
 
     res.writeHead(200, outHeaders);
     res.end(JSON.stringify(upstreamBody));
@@ -295,5 +390,5 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const port = Number(getArg("--port", "8788"));
   const proxy = createOpenAIProxy({ authorizerUrl, upstreamUrl, mockUpstream });
   const { address } = await proxy.start(port);
-  console.log(`AMF OpenAI proxy listening on http://${address.address}:${address.port} -> authorizer=${authorizerUrl} (mock=${mockUpstream})`);
+  console.log(`AMF v0.2 OpenAI proxy listening on http://${address.address}:${address.port} -> authorizer=${authorizerUrl} (mock=${mockUpstream})`);
 }

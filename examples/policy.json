@@ -1,5 +1,5 @@
 {
-  "version": "0.1",
+  "version": "0.2",
   "policy_id": "pol_default_dev",
   "unit_of_account": "USD",
   "scale": 6,
@@ -23,7 +23,10 @@
     "per_session_minor": 5000000,
     "per_day_minor": 20000000,
     "period_window": "rolling",
-    "count_outstanding_allowances": true
+    "count_outstanding_allowances": true,
+    "low_budget_threshold_pct": 20,
+    "low_runway_seconds": 300,
+    "shutdown_reserve_minor": 250000
   },
   "org": {
     "per_month_minor": 90000000,
@@ -84,5 +87,6 @@
     "paused_sessions": [],
     "paused_agents": [],
     "paused_principals": []
-  }
+  },
+  "refund_crediting": "operator_approval"
 }

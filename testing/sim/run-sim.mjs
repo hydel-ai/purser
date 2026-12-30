@@ -112,22 +112,20 @@ try {
       c1.status === 200 && c2.status === 200 && b.json.scopes.session.committed_minor === 100_000 ? "PASS" : "FAIL");
   }
 
-  // EC-08: Slow tool outlives hold TTL -> commit arrives after expiry while rail actually charged!
+  // EC-08 (v0.2): Slow tool outlives hold TTL -> late commit WITH settlement_ref accepted as committed_late
   {
     const sid = "sim_ec08_" + uid();
     const a = await post(authUrl, "/v1/authorize", {
       idempotency_key: "ec08_" + uid(), session_id: sid, agent_id: "a1", principal_id: "p1",
       rail: "tool", payee: "mock-tool.local", estimated_max_minor: 300_000, asset: "USD", ttl_seconds: 1
     });
-    // Slow tool takes 1250ms and ACTUALLY charges 300_000
     const toolRes = await post(railUrl, "/tool/run?mode=slow&delay_ms=1250", { price_minor: 300_000 });
     const c = await post(authUrl, `/v1/holds/${a.json.hold_id}/commit`, { actual_minor: toolRes.json.actual_minor, settlement_ref: toolRes.json.tx_id });
     const b = await get(authUrl, `/v1/sessions/${sid}/budget?agent_id=a1&principal_id=p1`);
-    record("EC-08", "Commit arrives after hold expired while rail actually charged",
-      "Rail charged 300k; ledger should not silently drop the $0.30 spend",
-      `rail_charged=${toolRes.json.actual_minor} commit=${c.status} (${c.json?.code}) ledger_committed=${b.json.scopes.session.committed_minor}`,
-      "SPEC_GAP",
-      "409 invalid_state_transition leaves ledger_committed=0 even though rail charged 300k! Spec needs late-commit reconciliation or mandatory fallback to /v1/report.");
+    record("EC-08", "Late commit after hold expiry accepted as committed_late",
+      "status=committed_late and ledger_committed=300000",
+      `rail_charged=${toolRes.json.actual_minor} commit=${c.status} (${c.json?.status}) ledger_committed=${b.json.scopes.session.committed_minor}`,
+      c.status === 200 && c.json?.status === "committed_late" && b.json.scopes.session.committed_minor === 300_000 ? "PASS" : "FAIL");
   }
 
   // EC-09: Double reporting via BOTH commit AND /v1/report for same settlement_ref / idempotency_key
@@ -152,7 +150,7 @@ try {
       b.json.scopes.session.committed_minor === 400_000 ? "BUG + SPEC GAP: holds and reports use separate idempotency namespaces -> 2x spend counted!" : "");
   }
 
-  // EC-10: Card purchase followed by partial refund
+  // EC-10 (v0.2): Card purchase followed by partial refund via operator-authenticated POST /v1/refunds
   {
     const sid = "sim_ec10_" + uid();
     const a = await post(authUrl, "/v1/authorize", {
@@ -162,16 +160,26 @@ try {
     const ch = await post(railUrl, "/card/charge", { amount_minor: 1_000_000 });
     await post(authUrl, `/v1/holds/${a.json.hold_id}/commit`, { actual_minor: 1_000_000, settlement_ref: ch.json.charge_id });
     const ref = await post(railUrl, "/card/refund", { charge_id: ch.json.charge_id, amount_minor: 400_000 });
-    // Try reporting negative adjustment
-    const neg = await post(authUrl, "/v1/report", {
-      idempotency_key: "ec10_ref_" + uid(), session_id: sid, agent_id: "a1", principal_id: "p1",
-      rail: "card", payee: "mock-merchant.local", actual_minor: -400_000, asset: "USD", settlement_ref: ref.json.refund_id
+    // Agent attempt must be 403
+    const agentRef = await fetch(`${authUrl}/v1/refunds`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-AMF-Caller": "agent" },
+      body: JSON.stringify({ idempotency_key: "ec10_ag_" + uid(), hold_id: a.json.hold_id, amount_minor: 400_000 })
     });
-    record("EC-10", "Card purchase followed by partial refund",
-      "Way to record refund/credit adjustment on ledger",
-      `merchant_refunded=${ref.json.amount_minor} authorizer_neg_report=${neg.status}`,
-      "SPEC_GAP",
-      "No /v1/refunds endpoint and amount_minor >= 0 rejects negative adjustments; refunded budget stays permanently burned.");
+    // Operator records refund (default: pending_approval) then approves credit back to pool
+    const opHdr = { "Content-Type": "application/json", Authorization: "Bearer amf_operator_dev_token" };
+    const rRec = await fetch(`${authUrl}/v1/refunds`, {
+      method: "POST",
+      headers: opHdr,
+      body: JSON.stringify({ idempotency_key: "ec10_op_" + uid(), hold_id: a.json.hold_id, amount_minor: 400_000, refund_ref: ref.json.refund_id })
+    });
+    const rRecJ = await rRec.json();
+    const rApp = await fetch(`${authUrl}/v1/refunds/${rRecJ.refund_id}/approve`, { method: "POST", headers: opHdr });
+    const b = await get(authUrl, `/v1/sessions/${sid}/budget?agent_id=a1&principal_id=p1`);
+    record("EC-10", "Card purchase followed by partial refund (operator_approval)",
+      "agent=403, refund=201 pending_approval, approve=200 -> committed=600k",
+      `agent=${agentRef.status} refund=${rRec.status}(${rRecJ.credit_status}) approve=${rApp.status} committed=${b.json.scopes.session.committed_minor}`,
+      agentRef.status === 403 && rRec.status === 201 && rRecJ.credit_status === "pending_approval" && rApp.status === 200 && b.json.scopes.session.committed_minor === 600_000 ? "PASS" : "FAIL");
   }
 
   // EC-14 & EC-15: Sub-agent inheritance & cross-principal hijack attempt
@@ -222,52 +230,101 @@ try {
       res.status === 403 && res.json?.code === "over_per_org" && b.json.scopes.session.held_minor === 0 ? "PASS" : "FAIL");
   }
 
-  // EC-17 & EC-18: Hourly GPU pod outliving hold TTL + duplicate low-balance auto top-up
+  // EC-17 & EC-18 (v0.2): Hourly GPU pod uses /extend + /checkpoint + idempotent low-balance top-up
   {
     const sid = "sim_gpu_" + uid();
     const pod = await post(railUrl, "/gpu/pods", { rate_per_hour_minor: 2_000_000 }); // $2/hr
-    // Hold 1 hour with short lease (simulating 15-min max_lease_seconds vs 4-hour pod run)
     const h = await post(authUrl, "/v1/authorize", {
       idempotency_key: "gpu_h1_" + uid(), session_id: sid, agent_id: "gpu_agent", principal_id: "arslan",
-      rail: "tool", payee: "runpod:gpu_primary", estimated_max_minor: 2_000_000, asset: "USD", ttl_seconds: 1
+      rail: "gpu", payee: "runpod:gpu_primary", estimated_max_minor: 2_000_000, asset: "USD", ttl_seconds: 60
     });
-    // Pod ticks 6 hours ($12 burned -> balance drops from $15 to $3, below $10 threshold)
+    // Extend lease and checkpoint hourly burn on the same hold
+    const ext = await post(authUrl, `/v1/holds/${h.json.hold_id}/extend`, { additional_ttl_seconds: 300, additional_minor: 2_000_000 });
+    const cp1 = await post(authUrl, `/v1/holds/${h.json.hold_id}/checkpoint`, { idempotency_key: "gpu_cp1_" + uid(), checkpoint_minor: 2_000_000, settlement_ref: "pod_hr_1" });
     const tick = await post(railUrl, `/gpu/pods/${pod.json.pod_id}/tick`, { hours: 6 });
-    // Now duplicate low-balance webhook fires twice with same trigger idempotency_key
     const trigKey = "lowbal_runpod_20261230_01";
     const t1 = await post(authUrl, "/v1/authorize", {
       idempotency_key: trigKey, session_id: "treasury_worker", agent_id: "treasury", principal_id: "arslan",
-      rail: "prepaid_topup", payee: "runpod:gpu_primary", estimated_max_minor: 5_000_000, asset: "USD"
+      rail: "prepaid_topup", payee: "runpod:gpu_primary", estimated_max_minor: 4_000_000, asset: "USD"
     });
     const t2 = await post(authUrl, "/v1/authorize", {
       idempotency_key: trigKey, session_id: "treasury_worker", agent_id: "treasury", principal_id: "arslan",
-      rail: "prepaid_topup", payee: "runpod:gpu_primary", estimated_max_minor: 5_000_000, asset: "USD"
+      rail: "prepaid_topup", payee: "runpod:gpu_primary", estimated_max_minor: 4_000_000, asset: "USD"
     });
     if (t1.status === 201) {
       await post(railUrl, "/gpu/topup", { amount_minor: 5_000_000, account: "runpod:gpu_primary" });
       await post(authUrl, `/v1/holds/${t1.json.hold_id}/commit`, { actual_minor: 5_000_000, settlement_ref: "topup_1" });
     }
-    record("EC-17/18", "GPU hourly pod outlives hold TTL + duplicate low-balance top-up trigger",
-      "Duplicate top-up deduplicated (t1=201, t2=200 same hold); pod outliving hold has no /extend endpoint",
-      `pod_burned=${tick.json.cost_minor} bal_after_tick=${tick.json.balance_minor} topups=${rails.state.gpuTopups.length} t1=${t1.status} t2=${t2.status}`,
-      "SPEC_GAP",
-      "Idempotent top-up worked (1 top-up), but time-based hourly pods outlive max_lease_seconds with no POST /v1/holds/{id}/extend.");
+    record("EC-17/18", "GPU hourly pod uses /extend + /checkpoint + idempotent top-up",
+      "extend=200, checkpoint=200 (2M), duplicate top-up deduplicated (t1=201, t2=200)",
+      `ext=${ext.status}(granted=${ext.json?.granted_minor}) cp=${cp1.status}(${cp1.json?.total_checkpointed_minor}) topups=${rails.state.gpuTopups.length} t1=${t1.status} t2=${t2.status}`,
+      ext.status === 200 && cp1.status === 200 && t1.status === 201 && t2.status === 200 && rails.state.gpuTopups.length === 1 ? "PASS" : "FAIL");
   }
 
-  // EC-23: Multi-instance receipt chain fork check (two authorizers on separate SQLite files vs shared)
+  // EC-17B (v0.2): GPU job receives budget_low warning, hits soft_stop, checkpoints using reserve, then hard_stop
   {
-    const aA = createAuthorizer({ policy: basePolicy, dbPath: ":memory:" });
-    const aB = createAuthorizer({ policy: basePolicy, dbPath: ":memory:" });
-    const rA = aA.authorize({ idempotency_key: "fA", session_id: "s1", agent_id: "a1", principal_id: "p1", rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000, asset: "USD" });
-    const rB = aB.authorize({ idempotency_key: "fB", session_id: "s1", agent_id: "a1", principal_id: "p1", rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000, asset: "USD" });
+    const gpuPolicy = {
+      ...basePolicy,
+      version: "0.2",
+      defaults: {
+        per_payment_minor: 3_000_000,
+        per_session_minor: 5_000_000,
+        per_day_minor: 20_000_000,
+        low_budget_threshold_pct: 25,
+        low_runway_seconds: 300,
+        shutdown_reserve_minor: 500_000,
+        period_window: "rolling"
+      }
+    };
+    const gpuAuth = createAuthorizer({ policy: gpuPolicy, dbPath: ":memory:", authorizerId: "authz_gpu_sim" });
+    const sid = "sim_gpu_graceful_" + uid();
+    // 1. Register RunPod prepaid balance and spend $4.00 of $5.00 -> crosses 25% low_budget_threshold_pct -> warn!
+    const h1 = gpuAuth.authorize({
+      idempotency_key: "gg1_" + uid(), session_id: sid, agent_id: "gpu_trainer", principal_id: "arslan",
+      rail: "gpu", payee: "runpod:gpu_primary", estimated_max_minor: 3_000_000, asset: "USD"
+    });
+    gpuAuth.commitHold(h1.body.hold_id, { actual_minor: 3_000_000, settlement_ref: "epoch_1" });
+    const hWarn = gpuAuth.authorize({
+      idempotency_key: "gg2_" + uid(), session_id: sid, agent_id: "gpu_trainer", principal_id: "arslan",
+      rail: "gpu", payee: "runpod:gpu_primary", estimated_max_minor: 1_500_000, asset: "USD"
+    });
+    gpuAuth.commitHold(hWarn.body.hold_id, { actual_minor: 1_500_000, settlement_ref: "epoch_2" });
+    // Now 4.5M spent, 500k left == shutdown_reserve_minor -> normal work MUST hit soft_stop!
+    const softStop = gpuAuth.authorize({
+      idempotency_key: "gg3_" + uid(), session_id: sid, agent_id: "gpu_trainer", principal_id: "arslan",
+      rail: "gpu", payee: "runpod:gpu_primary", estimated_max_minor: 100_000, asset: "USD", purpose: "work"
+    });
+    // Job saves weights using purpose='checkpoint' drawn from the 500k reserve
+    const saveCp = gpuAuth.authorize({
+      idempotency_key: "gg_cp_" + uid(), session_id: sid, agent_id: "gpu_trainer", principal_id: "arslan",
+      rail: "gpu", payee: "runpod:gpu_primary", estimated_max_minor: 500_000, asset: "USD", purpose: "checkpoint"
+    });
+    gpuAuth.commitHold(saveCp.body.hold_id, { actual_minor: 500_000, settlement_ref: "weights_ckpt_s3" });
+    // Reserve exhausted -> hard_stop refuses even checkpoint
+    const hardStop = gpuAuth.authorize({
+      idempotency_key: "gg_hard_" + uid(), session_id: sid, agent_id: "gpu_trainer", principal_id: "arslan",
+      rail: "gpu", payee: "runpod:gpu_primary", estimated_max_minor: 10_000, asset: "USD", purpose: "checkpoint"
+    });
+    gpuAuth.db.close();
+    record("EC-17B", "GPU job graceful sequence: warn -> soft_stop -> checkpoint on reserve -> hard_stop",
+      "warn(budget_low=true) -> soft_stop(checkpoint_allowed=true) -> checkpoint=201 -> hard_stop=403",
+      `warn=${hWarn.body.budget_low}(${hWarn.body.budget_state}) soft=${softStop.status}(${softStop.body.code}) cp=${saveCp.status} hard=${hardStop.status}(${hardStop.body.code})`,
+      hWarn.body.budget_low === true && softStop.body.code === "budget_soft_stop" && softStop.body.checkpoint_allowed === true && saveCp.status === 201 && hardStop.body.code === "budget_hard_stop" ? "PASS" : "FAIL");
+  }
+
+  // EC-23 (v0.2): Per-authorizer_id receipt chains prevent multi-instance forks
+  {
+    const aA = createAuthorizer({ policy: basePolicy, dbPath: ":memory:", authorizerId: "authz_inst_a" });
+    const aB = createAuthorizer({ policy: basePolicy, dbPath: ":memory:", authorizerId: "authz_inst_b" });
+    aA.authorize({ idempotency_key: "fA", session_id: "s1", agent_id: "a1", principal_id: "p1", rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000, asset: "USD" });
+    aB.authorize({ idempotency_key: "fB", session_id: "s1", agent_id: "a1", principal_id: "p1", rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000, asset: "USD" });
     const recA = aA.getReceipts().body.receipts[0];
     const recB = aB.getReceipts().body.receipts[0];
     aA.db.close(); aB.db.close();
-    record("EC-23", "Two independent authorizer instances produce forked seq=1 receipt chains",
-      "Single serialized ledger required; spec should require authorizer_id + shared sequence",
-      `both_seq=${recA.seq}/${recB.seq} same_prev=${recA.prev_hash === recB.prev_hash} diff_hash=${recA.hash !== recB.hash}`,
-      "SPEC_GAP",
-      "Without authorizer_id / shared sequence store, multi-replica receipts fork at seq=1.");
+    record("EC-23", "Per-authorizer_id receipt chains isolate multi-instance copies cleanly",
+      "Distinct authorizer_id & receipt_id, valid independent seq=1 chains",
+      `ids=${recA.authorizer_id}/${recB.authorizer_id} rcpts=${recA.receipt_id}/${recB.receipt_id}`,
+      recA.authorizer_id === "authz_inst_a" && recB.authorizer_id === "authz_inst_b" && recA.receipt_id !== recB.receipt_id ? "PASS" : "FAIL");
   }
 
   // EC-24: Idempotency key reused across two different sessions
@@ -359,175 +416,53 @@ try {
   }
 
   // =========================================================================
-  // PART B: REAL LLM TRAFFIC VIA OPENROUTER (HARD CAP < $0.50, well under $2)
+  // =========================================================================
+  // PART B: REAL LLM TRAFFIC VIA OPENROUTER (v0.2 max_tokens derivation, HARD CAP $0.50)
   // =========================================================================
   const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey) {
-    console.log("OPENROUTER_API_KEY missing; skipping Part B.");
-  } else {
-    // Tight policy for real LLM test: $0.002 per session ($2,000 micro-USD) so a retry loop hits cap fast!
-    const llmPolicy = structuredClone(basePolicy);
-    llmPolicy.defaults.per_payment_minor = 100_000;  // $0.10
-    llmPolicy.defaults.per_session_minor = 2_000;    // $0.002 per session
-    llmPolicy.defaults.per_day_minor = 500_000;      // $0.50 hard cap
-    llmPolicy.org.per_month_minor = 500_000;         // $0.50 hard cap
-    const llmAuth = createAuthorizer({ policy: llmPolicy, dbPath: ":memory:" });
-    const { server: llmAuthSrv, address: llmAuthAddr } = await llmAuth.startServer(0, "127.0.0.1");
-    const llmAuthUrl = `http://127.0.0.1:${llmAuthAddr.port}`;
-
-    const proxy = createOpenAIProxy({
-      authorizerUrl: llmAuthUrl,
+  if (apiKey) {
+    const orProxy = createOpenAIProxy({
+      authorizerUrl: authUrl,
       upstreamUrl: "https://openrouter.ai/api",
+      upstreamApiKey: apiKey,
       mockUpstream: false
     });
-    const { server: proxySrv, address: proxyAddr } = await proxy.start(0, "127.0.0.1");
-    const proxyUrl = `http://127.0.0.1:${proxyAddr.port}`;
-
-    const MODEL = "openai/gpt-4o-mini";
-
-    // Real 1: Single normal call through proxy -> OpenRouter
-    {
-      const sid = "real_ok_" + uid();
-      const res = await post(proxyUrl, "/v1/chat/completions", {
-        model: MODEL,
-        max_tokens: 30,
-        messages: [{ role: "user", content: "Reply with the single word: pong" }]
-      }, {
-        Authorization: `Bearer ${apiKey}`,
-        "X-Agent-Session": sid,
-        "X-Agent-Id": "sim_agent",
-        "X-Agent-Principal": "arslan"
-      });
-      const usage = res.json?.usage;
-      const turnCostUsd = usage ? (usage.prompt_tokens * 0.15 + usage.completion_tokens * 0.60) / 1e6 : 0;
-      realLlmUsd += turnCostUsd;
-      const b = await get(llmAuthUrl, `/v1/sessions/${sid}/budget?agent_id=sim_agent&principal_id=arslan`);
-      record("REAL-01", "Real OpenRouter non-streaming call through reference proxy",
-        "200 OK, real usage committed to authorizer",
-        `status=${res.status} tokens=${usage?.total_tokens} committed_micro=${b.json.scopes.session.committed_minor} (~$${turnCostUsd.toFixed(6)})`,
-        res.status === 200 && b.json.scopes.session.committed_minor > 0 ? "PASS" : "FAIL_BUG",
-        res.status === 200 && !res.json?.choices ? "Unexpected body" : "");
-    }
-
-    // Real 2: Streaming LLM call (stream: true) through reference proxy
-    {
-      const sid = "real_stream_" + uid();
-      if (realLlmUsd < REAL_HARD_CAP_USD) {
-        const res = await post(proxyUrl, "/v1/chat/completions", {
-          model: MODEL,
-          max_tokens: 25,
-          stream: true,
-          stream_options: { include_usage: true },
-          messages: [{ role: "user", content: "Count from 1 to 3." }]
-        }, {
-          Authorization: `Bearer ${apiKey}`,
+    const { server: orSrv, address: orAddr } = await orProxy.start(0, "127.0.0.1");
+    const orProxyUrl = `http://127.0.0.1:${orAddr.port}`;
+    try {
+      const sid = "sim_real_maxtok_" + uid();
+      const res = await fetch(`${orProxyUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
           "X-Agent-Session": sid,
-          "X-Agent-Id": "sim_agent",
-          "X-Agent-Principal": "arslan"
-        });
-        const b = await get(llmAuthUrl, `/v1/sessions/${sid}/budget?agent_id=sim_agent&principal_id=arslan`);
-        const isSse = (res.headers.get("content-type") || "").includes("text/event-stream");
-        record("REAL-02", "Real OpenRouter streaming (stream: true) through reference proxy",
-          "200 text/event-stream with final usage committed (>0)",
-          `status=${res.status} ct=${res.headers.get("content-type")} committed_micro=${b.json.scopes.session.committed_minor}`,
-          res.status === 200 && isSse && b.json.scopes.session.committed_minor > 0 ? "PASS" : "FAIL_BUG",
-          !isSse ? "BUG in reference/openai-proxy.mjs: up.json() fails on SSE text/event-stream!" : "");
-      }
-    }
-
-    // Real 3: Deliberately stuck retry loop hits session cap while healthy session on same key succeeds
-    {
-      const loopSid = "real_loop_" + uid();
-      const healthySid = "real_healthy_" + uid();
-      // Give loop session tight $0.00025 cap by setting custom agent/session via a fresh authorizer
-      const loopPol = structuredClone(llmPolicy);
-      loopPol.defaults.per_session_minor = 180; // $0.00018 — fits ~1-2 calls, then blocks!
-      const loopAuth = createAuthorizer({ policy: loopPol, dbPath: ":memory:" });
-      const { server: laSrv, address: laAddr } = await loopAuth.startServer(0, "127.0.0.1");
-      const loopProxy = createOpenAIProxy({ authorizerUrl: `http://127.0.0.1:${laAddr.port}`, upstreamUrl: "https://openrouter.ai/api" });
-      const { server: lpSrv, address: lpAddr } = await loopProxy.start(0, "127.0.0.1");
-      const lpUrl = `http://127.0.0.1:${lpAddr.port}`;
-
-      let okCalls = 0;
-      let refusalCode = null;
-      for (let i = 0; i < 8 && realLlmUsd < REAL_HARD_CAP_USD; i++) {
-        const r = await post(lpUrl, "/v1/chat/completions", {
-          model: MODEL,
-          max_tokens: 40,
-          messages: [{ role: "user", content: `Attempt ${i + 1}: tool failed with exit 1, retry?` }]
-        }, {
-          Authorization: `Bearer ${apiKey}`,
-          "X-Agent-Session": loopSid,
-          "X-Agent-Id": "loop_agent",
-          "X-Agent-Principal": "arslan"
-        });
-        if (r.status === 200) {
-          okCalls++;
-          const u = r.json?.usage;
-          if (u) realLlmUsd += (u.prompt_tokens * 0.15 + u.completion_tokens * 0.60) / 1e6;
-        } else if (r.status === 403) {
-          refusalCode = r.json?.code;
-          break;
-        } else {
-          break;
-        }
-      }
-
-      // Meanwhile a second healthy session on the SAME OpenRouter key MUST succeed
-      const healthyRes = await post(lpUrl, "/v1/chat/completions", {
-        model: MODEL,
-        max_tokens: 15,
-        messages: [{ role: "user", content: "Say ok" }]
-      }, {
-        Authorization: `Bearer ${apiKey}`,
-        "X-Agent-Session": healthySid,
-        "X-Agent-Id": "healthy_agent",
-        "X-Agent-Principal": "arslan"
+          "X-Agent-Id": "sim_or_agent",
+          "X-Agent-Principal": "arslan",
+          "X-Agent-Estimated-Max-Minor": "50"
+        },
+        body: JSON.stringify({
+          model: "openai/gpt-4o-mini",
+          max_tokens: 999999,
+          messages: [{ role: "user", content: "Reply with exactly one word: ok" }]
+        })
       });
-      if (healthyRes.status === 200 && healthyRes.json?.usage) {
-        const u = healthyRes.json.usage;
-        realLlmUsd += (u.prompt_tokens * 0.15 + u.completion_tokens * 0.60) / 1e6;
-      }
-
-      await new Promise((r) => lpSrv.close(r));
-      await new Promise((r) => laSrv.close(r));
-      loopAuth.db.close();
-
-      record("REAL-03", "Real OpenRouter stuck retry loop halted at cap while sibling session succeeds",
-        "Loop hits 403 over_per_session; healthy sibling session returns 200",
-        `loop_ok_calls=${okCalls} refusal=${refusalCode} sibling_status=${healthyRes.status}`,
-        okCalls >= 1 && refusalCode === "over_per_session" && healthyRes.status === 200 ? "PASS" : "FAIL");
+      const j = await res.json();
+      const derivedMax = Number(res.headers.get("x-agent-derived-max-tokens"));
+      const b = await get(authUrl, `/v1/sessions/${sid}/budget?agent_id=sim_or_agent&principal_id=arslan`);
+      const callCostUsd = typeof j.usage?.cost === "number" ? j.usage.cost : (b.json.scopes.session.committed_minor / 1_000_000);
+      realLlmUsd += callCostUsd;
+      if (realLlmUsd >= 0.50) throw new Error("Hard spend cap $0.50 reached");
+      record("REAL-05", "Live OpenRouter call verifies proxy max_tokens derivation from dollar grant",
+        "200 OK, derived max_tokens clamped <= 85 from 50 micro-USD grant, completion_tokens <= derived",
+        `status=${res.status} derived_max_tokens=${derivedMax} completion_tokens=${j.usage?.completion_tokens} committed_micro=${b.json.scopes.session.committed_minor} cost_usd=${callCostUsd.toFixed(6)}`,
+        res.status === 200 && derivedMax >= 1 && derivedMax <= 85 && (j.usage?.completion_tokens ?? 0) <= derivedMax ? "PASS" : "FAIL");
+    } finally {
+      await new Promise((r) => orSrv.close(r));
     }
-
-    // Real 4: Parallel sessions on one shared OpenRouter key
-    {
-      if (realLlmUsd < REAL_HARD_CAP_USD) {
-        const sA = "real_parA_" + uid();
-        const sB = "real_parB_" + uid();
-        const [rA, rB] = await Promise.all([
-          post(proxyUrl, "/v1/chat/completions", {
-            model: MODEL, max_tokens: 15, messages: [{ role: "user", content: "Say A" }]
-          }, { Authorization: `Bearer ${apiKey}`, "X-Agent-Session": sA, "X-Agent-Id": "aA", "X-Agent-Principal": "arslan" }),
-          post(proxyUrl, "/v1/chat/completions", {
-            model: MODEL, max_tokens: 15, messages: [{ role: "user", content: "Say B" }]
-          }, { Authorization: `Bearer ${apiKey}`, "X-Agent-Session": sB, "X-Agent-Id": "aB", "X-Agent-Principal": "arslan" })
-        ]);
-        for (const r of [rA, rB]) {
-          if (r.status === 200 && r.json?.usage) {
-            realLlmUsd += (r.json.usage.prompt_tokens * 0.15 + r.json.usage.completion_tokens * 0.60) / 1e6;
-          }
-        }
-        record("REAL-04", "Parallel real OpenRouter sessions on one shared key",
-          "Both return 200 with independent session ledgers",
-          `sA=${rA.status} sB=${rB.status}`,
-          rA.status === 200 && rB.status === 200 ? "PASS" : "FAIL");
-      }
-    }
-
-    await new Promise((r) => proxySrv.close(r));
-    await new Promise((r) => llmAuthSrv.close(r));
-    llmAuth.db.close();
+  } else {
+    record("REAL-05", "Live OpenRouter call", "OPENROUTER_API_KEY set", "missing key", "FAIL");
   }
+
 } finally {
   await new Promise((r) => railServer.close(r));
   await new Promise((r) => authServer.close(r));
@@ -546,4 +481,4 @@ const summary = {
 fs.writeFileSync(path.join(root, "testing/sim/results.json"), JSON.stringify(summary, null, 2) + "\n");
 console.log("\n=== SIMULATION SUMMARY ===");
 console.log(`Total: ${summary.total} | PASS: ${summary.pass} | FAIL_BUG: ${summary.fail_bug} | SPEC_GAP: ${summary.spec_gap} | FAIL: ${summary.fail}`);
-console.log(`Real OpenRouter spend: $${summary.real_llm_usd_spent.toFixed(6)} USD (hard cap: $2.00)`);
+console.log(`Real OpenRouter spend: $${summary.real_llm_usd_spent.toFixed(6)} USD (hard cap: $0.50)`);

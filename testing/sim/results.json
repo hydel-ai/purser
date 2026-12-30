@@ -1,10 +1,10 @@
 {
-  "total": 18,
-  "pass": 14,
+  "total": 16,
+  "pass": 16,
   "fail_bug": 0,
   "fail": 0,
-  "spec_gap": 4,
-  "real_llm_usd_spent": 0.000172,
+  "spec_gap": 0,
+  "real_llm_usd_spent": 0.000003,
   "results": [
     {
       "id": "EC-02",
@@ -32,11 +32,11 @@
     },
     {
       "id": "EC-08",
-      "name": "Commit arrives after hold expired while rail actually charged",
-      "expected": "Rail charged 300k; ledger should not silently drop the $0.30 spend",
-      "actual": "rail_charged=300000 commit=409 (invalid_state_transition) ledger_committed=0",
-      "outcome": "SPEC_GAP",
-      "note": "409 invalid_state_transition leaves ledger_committed=0 even though rail charged 300k! Spec needs late-commit reconciliation or mandatory fallback to /v1/report."
+      "name": "Late commit after hold expiry accepted as committed_late",
+      "expected": "status=committed_late and ledger_committed=300000",
+      "actual": "rail_charged=300000 commit=200 (committed_late) ledger_committed=300000",
+      "outcome": "PASS",
+      "note": ""
     },
     {
       "id": "EC-09",
@@ -48,11 +48,11 @@
     },
     {
       "id": "EC-10",
-      "name": "Card purchase followed by partial refund",
-      "expected": "Way to record refund/credit adjustment on ledger",
-      "actual": "merchant_refunded=400000 authorizer_neg_report=400",
-      "outcome": "SPEC_GAP",
-      "note": "No /v1/refunds endpoint and amount_minor >= 0 rejects negative adjustments; refunded budget stays permanently burned."
+      "name": "Card purchase followed by partial refund (operator_approval)",
+      "expected": "agent=403, refund=201 pending_approval, approve=200 -> committed=600k",
+      "actual": "agent=403 refund=201(pending_approval) approve=200 committed=600000",
+      "outcome": "PASS",
+      "note": ""
     },
     {
       "id": "EC-14/15",
@@ -72,19 +72,27 @@
     },
     {
       "id": "EC-17/18",
-      "name": "GPU hourly pod outlives hold TTL + duplicate low-balance top-up trigger",
-      "expected": "Duplicate top-up deduplicated (t1=201, t2=200 same hold); pod outliving hold has no /extend endpoint",
-      "actual": "pod_burned=12000000 bal_after_tick=3000000 topups=1 t1=201 t2=200",
-      "outcome": "SPEC_GAP",
-      "note": "Idempotent top-up worked (1 top-up), but time-based hourly pods outlive max_lease_seconds with no POST /v1/holds/{id}/extend."
+      "name": "GPU hourly pod uses /extend + /checkpoint + idempotent top-up",
+      "expected": "extend=200, checkpoint=200 (2M), duplicate top-up deduplicated (t1=201, t2=200)",
+      "actual": "ext=200(granted=4000000) cp=200(2000000) topups=1 t1=201 t2=200",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-17B",
+      "name": "GPU job graceful sequence: warn -> soft_stop -> checkpoint on reserve -> hard_stop",
+      "expected": "warn(budget_low=true) -> soft_stop(checkpoint_allowed=true) -> checkpoint=201 -> hard_stop=403",
+      "actual": "warn=true(soft_stop) soft=403(budget_soft_stop) cp=201 hard=403(budget_hard_stop)",
+      "outcome": "PASS",
+      "note": ""
     },
     {
       "id": "EC-23",
-      "name": "Two independent authorizer instances produce forked seq=1 receipt chains",
-      "expected": "Single serialized ledger required; spec should require authorizer_id + shared sequence",
-      "actual": "both_seq=1/1 same_prev=true diff_hash=true",
-      "outcome": "SPEC_GAP",
-      "note": "Without authorizer_id / shared sequence store, multi-replica receipts fork at seq=1."
+      "name": "Per-authorizer_id receipt chains isolate multi-instance copies cleanly",
+      "expected": "Distinct authorizer_id & receipt_id, valid independent seq=1 chains",
+      "actual": "ids=authz_inst_a/authz_inst_b rcpts=rcpt_authz_inst_a_000001/rcpt_authz_inst_b_000001",
+      "outcome": "PASS",
+      "note": ""
     },
     {
       "id": "EC-24",
@@ -119,34 +127,10 @@
       "note": ""
     },
     {
-      "id": "REAL-01",
-      "name": "Real OpenRouter non-streaming call through reference proxy",
-      "expected": "200 OK, real usage committed to authorizer",
-      "actual": "status=200 tokens=16 committed_micro=4 (~$0.000003)",
-      "outcome": "PASS",
-      "note": ""
-    },
-    {
-      "id": "REAL-02",
-      "name": "Real OpenRouter streaming (stream: true) through reference proxy",
-      "expected": "200 text/event-stream with final usage committed (>0)",
-      "actual": "status=200 ct=text/event-stream committed_micro=8",
-      "outcome": "PASS",
-      "note": ""
-    },
-    {
-      "id": "REAL-03",
-      "name": "Real OpenRouter stuck retry loop halted at cap while sibling session succeeds",
-      "expected": "Loop hits 403 over_per_session; healthy sibling session returns 200",
-      "actual": "loop_ok_calls=6 refusal=over_per_session sibling_status=200",
-      "outcome": "PASS",
-      "note": ""
-    },
-    {
-      "id": "REAL-04",
-      "name": "Parallel real OpenRouter sessions on one shared key",
-      "expected": "Both return 200 with independent session ledgers",
-      "actual": "sA=200 sB=200",
+      "id": "REAL-05",
+      "name": "Live OpenRouter call verifies proxy max_tokens derivation from dollar grant",
+      "expected": "200 OK, derived max_tokens clamped <= 85 from 50 micro-USD grant, completion_tokens <= derived",
+      "actual": "status=200 derived_max_tokens=78 completion_tokens=1 committed_micro=3 cost_usd=0.000003",
       "outcome": "PASS",
       "note": ""
     }

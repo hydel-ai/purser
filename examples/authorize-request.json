@@ -13,5 +13,6 @@
   "metadata": {
     "model": "gpt-4o-mini",
     "max_tokens": 4096
-  }
+  },
+  "purpose": "work"
 }

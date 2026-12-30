@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentmoneyframework.org/schemas/v0.1/authorize-request.schema.json",
+  "$id": "https://agentmoneyframework.org/schemas/v0.2/authorize-request.schema.json",
   "title": "AMF Authorize Request",
   "type": "object",
   "additionalProperties": false,
@@ -48,7 +48,9 @@
         "card",
         "prepaid_topup",
         "allowance",
-        "treasury"
+        "treasury",
+        "gpu",
+        "system"
       ]
     },
     "payee": {
@@ -89,6 +91,20 @@
     },
     "metadata": {
       "type": "object"
+    },
+    "purpose": {
+      "enum": [
+        "work",
+        "checkpoint",
+        "shutdown"
+      ],
+      "default": "work",
+      "description": "Spend intent class. Only 'checkpoint' or 'shutdown' may draw from shutdown_reserve_minor during soft_stop."
+    },
+    "allowance_expires_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Optional expiry timestamp for action_kind='allowance' grants."
     }
   }
 }

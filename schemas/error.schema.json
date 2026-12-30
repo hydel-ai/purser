@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentmoneyframework.org/schemas/v0.1/error.schema.json",
+  "$id": "https://agentmoneyframework.org/schemas/v0.2/error.schema.json",
   "title": "AMF Error / Refusal",
   "type": "object",
   "additionalProperties": false,
@@ -45,7 +45,12 @@
         "idempotency_conflict",
         "invalid_state_transition",
         "overage_not_allowed",
-        "do_not_retry"
+        "do_not_retry",
+        "budget_soft_stop",
+        "budget_hard_stop",
+        "unauthorized_caller",
+        "refund_exceeds_committed",
+        "grant_too_small"
       ]
     },
     "retry": {
@@ -99,6 +104,21 @@
     "message": {
       "type": "string",
       "minLength": 1
+    },
+    "budget_state": {
+      "enum": [
+        "normal",
+        "warn",
+        "soft_stop",
+        "hard_stop"
+      ]
+    },
+    "checkpoint_allowed": {
+      "type": "boolean"
+    },
+    "reserve_remaining_minor": {
+      "type": "integer",
+      "minimum": 0
     }
   }
 }

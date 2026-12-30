@@ -1,6 +1,6 @@
 {
   "name": "agent-money-framework",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Open spend-authorization protocol, JSON Schemas, Core reference implementation, and conformance suite for AI agents interacting with money.",

@@ -1,4 +1,4 @@
-# Agent Money Framework (AMF) — Specification v0.1
+# Agent Money Framework (AMF) — Specification v0.2
 
 **Status:** Draft Specification (v0.1, December 2026)  
 **Working Name:** Agent Money Framework (`agent-money-framework`)  
@@ -69,6 +69,8 @@ sequenceDiagram
 ---
 
 ## 3. Data Representation & Units
+
+**Spend is ALWAYS measured and capped in money minor units (e.g., micro-USD).** Upstream billing units such as LLM tokens, GPU seconds, or API credits are strictly provider billing details used to estimate and compute money cost; AMF intentionally has **no separate token cap**.
 
 1. **Monetary amounts** MUST be represented as non-negative **integer minor units** (`int64` / JSON integer in `[0, 2^53 - 1]`) paired with an `asset` and `scale`. Implementations MUST NOT use floating-point arithmetic for budget checks or ledger sums.
 2. **Asset identifiers (`asset`)** MUST use either:
@@ -393,6 +395,54 @@ Motivation: agents that rent GPUs or call prepaid APIs stop (and on some GPU pro
 For stablecoin rails (`x402`, `mpp`, on-chain top-ups), receipts MAY include the optional `stablecoin` block (`asset`, `issuer`, `issuer_jurisdiction`, `chain`, `tx_hash`, `compliance_note`). This metadata is informational and is not a compliance determination. Note: the GENIUS Act and the OCC final rule implementing it take effect on January 18, 2027; operators should verify what reporting or issuer rules apply to their jurisdiction.
 
 ---
+
+
+---
+
+## 12.4 v0.2 Normative Protocol Extensions (Core)
+
+The following rules are normative in AMF **v0.2** and supersede any silence or ambiguity in v0.1:
+
+### A. Late Commits After Hold Expiry (`committed_late`)
+- `POST /v1/holds/{hold_id}/commit` on a hold in state `expired` **MUST** be accepted when the request includes `settlement_ref` (a non-empty string) or a `proof` object demonstrating that money actually moved on the rail.
+- The hold transitions `expired -> committed_late`, and its `actual_minor` **MUST** count against all applicable scopes even if doing so pushes one or more scopes above `limit_minor`.
+- If a late commit pushes any scope over its limit, that scope is **tripped** (`budget_state: "hard_stop"`): all subsequent `authorize` requests against that scope **MUST** be refused until an operator intervenes or the period window rolls over.
+- A `committed_late` decision **MUST** emit a receipt with `decision: "committed_late"`, `over_limit: true` (when over cap), and `breached_scopes`, and **MUST** record/emit an operator alert (`over_limit_late_commit`).
+- A `commit` on an `expired` hold *without* `settlement_ref` or `proof` **MUST** still be rejected with `409 invalid_state_transition`.
+
+### B. Operator-Authenticated Refunds (`POST /v1/refunds`)
+- `POST /v1/refunds` records a partial or full refund against a `committed` or `committed_late` hold (referenced by `hold_id` or `settlement_ref`).
+- **Authentication boundary:** `POST /v1/refunds` and `POST /v1/refunds/{refund_id}/approve` **MUST** be operator- or rail-webhook-authenticated and **MUST NEVER** be agent-callable. Requests lacking valid operator/webhook credentials (or presenting an agent caller identity) **MUST** be rejected with `403 unauthorized_caller`.
+- Cumulative refunds against a hold **MUST NOT** exceed the hold's original `actual_minor`; attempts to exceed it **MUST** be rejected with `409 refund_exceeds_committed`.
+- Every refund **MUST** append a `decision: "refunded"` receipt.
+- Policy property `refund_crediting: "auto" | "operator_approval"` controls whether refunded amounts return to the originating scope's budget pool:
+  - **Safe default: `"operator_approval"`** — prevents refund-looping attacks (where a compromised agent or colluding merchant repeatedly charges and refunds to recycle velocity/cumulative caps). Refunds are recorded with `credit_status: "pending_approval"` and only credit the budget pool after an operator calls `POST /v1/refunds/{refund_id}/approve` (which emits a `decision: "refund_credited"` receipt).
+  - **`"auto"`** — credits the budget pool immediately (`credit_status: "credited"`), subject to optional policy ceiling `max_refund_credits_per_day_minor` which automatically downgrades excess daily refund credits to `"pending_approval"` with an operator alert.
+
+### C. Long Jobs & Universal Built-In Safety Rails (All Job Types)
+These safety rails apply universally to **all** job types (LLM loops, coding agents, batch pipelines, GPU pods, x402 workflows):
+1. **Hold Extension (`POST /v1/holds/{hold_id}/extend`):** Extends an active (`held`) lease's `expires_at` by `additional_ttl_seconds` (bounded per call by `max_lease_seconds`) and optionally increases `granted_minor` by `additional_minor` (checked atomically against all scopes). Emits a `decision: "extended"` receipt.
+2. **Incremental Checkpoint Commits (`POST /v1/holds/{hold_id}/checkpoint`):** Commits an incremental `checkpoint_minor` on an active lease without closing it, shifting spend from `held_minor` to `committed_minor` and emitting a `decision: "checkpoint_committed"` receipt.
+3. **Universal Low-Budget & Runway Signal (`budget_low`):** When any applicable scope crosses `low_budget_threshold_pct` (percent remaining) or `low_runway_seconds` (estimated seconds remaining at observed burn rate), OR when a registered prepaid balance (`POST /v1/balances/{balance_id}`, e.g. a RunPod GPU balance under `+Treasury`) crosses its threshold, the authorizer **MUST** surface `budget_low: true`, `budget_state`, and `runway_seconds` in responses, emit headers `X-Agent-Budget-Low: true`, `X-Agent-Budget-State`, and `X-Agent-Runway-Seconds`, and emit an optional webhook/alert.
+4. **Save-Progress Reserve (`shutdown_reserve_minor`) & Normative Graceful Sequence:**
+   - Every scope MAY configure `shutdown_reserve_minor` held back exclusively for graceful exit work.
+   - Normative sequence: **`normal` → `warn`** (`budget_low: true`; normal work allowed) **→ `soft_stop`** (new `purpose: "work"` requests refused with `403 budget_soft_stop`, `checkpoint_allowed: true`, `reserve_remaining_minor`; only `purpose: "checkpoint"` or `"shutdown"` requests are admitted against `shutdown_reserve_minor`) **→ `hard_stop`** (reserve exhausted or session killed; ALL requests including `checkpoint` refused with `403 budget_hard_stop` or `kill_switch`).
+   - **Threat model:** A misbehaving or prompt-injected agent that falsely tags normal work with `purpose: "checkpoint"` can consume **at most** `shutdown_reserve_minor` (a small, operator-set, non-renewable reserve) and every checkpoint spend is explicitly tagged in the receipt chain.
+   - **`+Treasury` Prepaid GPU Tie-In:** For RunPod-style prepaid GPU accounts that terminate pods abruptly on $0 balance, the treasury poller registers the provider balance and hourly burn rate via `POST /v1/balances/{balance_id}`. When runway crosses `low_runway_seconds`, the job receives `X-Agent-Budget-Low: true` and either auto-tops up from the dollar-stable reserve (within `max_draw_per_day_minor`) or enters `soft_stop` so the job can checkpoint model weights before pod termination.
+
+### D. Per-Authorizer Receipt Chains (`authorizer_id`)
+- Every receipt **MUST** include `authorizer_id`, identifying the specific authorizer instance (one running copy of the referee service) that produced it.
+- Each authorizer instance **MUST** maintain a strictly serialized `(seq, prev_hash)` hash chain scoped to its `authorizer_id`, with `hash = sha256(canonicalJson(receipt_without_hash))`. Multiple running copies therefore never collide or fork at `seq = 1`.
+
+### E. Unified Idempotency Namespace
+- `idempotency_key` **MUST** occupy a single shared namespace across `/v1/authorize`, `/v1/holds/{id}/checkpoint`, `/v1/report`, and `/v1/refunds`.
+- Replaying the same `idempotency_key` on the same endpoint with an identical payload returns `200 OK` with the original result; a different payload returns `409 idempotency_conflict`. Replaying an already-committed hold's `idempotency_key` on `/v1/report` **MUST** deduplicate (`200 OK`, `deduplicated: true`) and **MUST NOT** double-count spend.
+
+### F. LLM Proxy `max_tokens` Derivation, FX Rate Lock, Allowance Release & Streaming
+1. **LLM Per-Call Ceiling:** An LLM proxy **MUST** derive `max_tokens` (or the provider equivalent such as `max_completion_tokens`) from the granted dollar amount and the model's pricing: `floor(((granted_minor - estimated_input_cost_minor) * 1_000_000) / output_price_per_M)`, clamping any caller-supplied `max_tokens` downward so a single call cannot meaningfully exceed its dollar grant. If `granted_minor` cannot cover estimated input cost plus 1 output token, the proxy **MUST** release the hold and return `403 grant_too_small` without calling upstream.
+2. **FX Rate Lock:** When `asset !== policy.unit_of_account`, the conversion rate (`rate_to_unit_numerator / rate_to_unit_denominator`) **MUST** be locked onto the hold at `authorize` time and reused for `commit`, `committed_late`, `checkpoint`, and `refund` on that hold.
+3. **Allowance Revocation / Expiry Release:** For `action_kind: "allowance"`, calling `POST /v1/holds/{id}/release` with `reason: "allowance_revoked"` or `"allowance_expired"` (or reaching `allowance_expires_at`) releases the hold and appends a `decision: "allowance_released"` receipt.
+4. **Streaming LLM Accounting (Normative):** Streaming LLM clients/proxies **MUST** request usage reporting where supported (e.g. `stream_options: { include_usage: true }`) and **MUST** commit a conservative fallback estimate (never `0` and never silently releasing) if any output tokens were emitted before a mid-stream disconnect or omitted usage, setting `delivery: "unknown"` when final usage was not received.
 
 ## 13. Conformance
 

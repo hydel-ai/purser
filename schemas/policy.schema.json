@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentmoneyframework.org/schemas/v0.1/policy.schema.json",
+  "$id": "https://agentmoneyframework.org/schemas/v0.2/policy.schema.json",
   "title": "AMF Policy",
-  "description": "Operator-owned spend authorization policy for Agent Money Framework v0.1.",
+  "description": "Operator-owned spend authorization policy for Agent Money Framework v0.2.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -306,6 +306,33 @@
           }
         }
       }
+    },
+    "refund_crediting": {
+      "enum": [
+        "auto",
+        "operator_approval"
+      ],
+      "default": "operator_approval",
+      "description": "Controls whether recorded refunds automatically credit back the budget pool or require explicit operator approval."
+    },
+    "max_refund_credits_per_day_minor": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional daily ceiling on refund credits back to budget pools to mitigate refund-looping."
+    },
+    "webhooks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "low_budget_url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "over_limit_alert_url": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
     }
   },
   "$defs": {
@@ -339,6 +366,22 @@
         "count_outstanding_allowances": {
           "type": "boolean",
           "default": true
+        },
+        "low_budget_threshold_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Percentage of scope limit remaining at or below which budget_low warnings trigger (e.g., 20)."
+        },
+        "low_runway_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Estimated remaining runway in seconds (based on burn rate) at or below which budget_low warnings trigger."
+        },
+        "shutdown_reserve_minor": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Amount held back in this scope exclusively for purpose='checkpoint' or 'shutdown' spends after normal work is soft-stopped."
         }
       }
     }

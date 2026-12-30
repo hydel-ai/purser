@@ -1,18 +1,27 @@
 # Roadmap
 
-## v0.1 (Current)
+## v0.1 (Completed)
 - Normative protocol specification (`SPEC.md`, RFC 2119/8174) with Core + optional profiles (`+Approvals`, `+Treasury`, `+Breakers`, `+Stablecoin`).
 - Validated Draft 2020-12 JSON Schemas (`schemas/`) and examples (`examples/`).
 - Minimal SQLite-backed Core authorizer and thin OpenAI-compatible proxy (`reference/`).
 - 12-test Core conformance suite (`conformance/run.mjs`).
 
-## v0.2 (Next — Real-World Adapters & Multi-Process Store)
+## v0.2 (Current — Simulation-Hardened Protocol)
+- **Late commits (`committed_late`):** Expired holds with `settlement_ref` commit accurately, trip over-cap scopes, and alert operators.
+- **Operator/webhook-authenticated refunds (`POST /v1/refunds`):** `refund_crediting: "operator_approval" | "auto"` (safe default: `operator_approval`) with refund-looping guard.
+- **Universal long-job safety rails:** `POST /v1/holds/{id}/extend`, `POST /v1/holds/{id}/checkpoint`, `budget_low` / `runway_seconds` warnings (including prepaid GPU balances), and `shutdown_reserve_minor` (`warn → soft_stop → hard_stop`).
+- **Per-authorizer receipt chains:** `authorizer_id` on every receipt with serialized `(seq, prev_hash)` per running copy of the referee service.
+- **Unified idempotency namespace** across `authorize`, `checkpoint`, `report`, and `refunds`.
+- **LLM proxy `max_tokens` derivation** strictly from dollar grants (money-only caps, no separate token cap), normative streaming disconnect accounting, FX rate locking at `authorize`, and allowance revocation release.
+- **22-test conformance suite** (22/22 passing) + **16-scenario rail & live OpenRouter simulation harness** (16/16 passing, 0 spec gaps).
+
+## v0.3 (Next — Production Adapters & Multi-Process Store)
 1. **Bifrost session-budget bridge:** Integrate `x-bf-session-id <-> X-Agent-Session` so Bifrost's session guard and an external payment proxy share one AMF authorizer.
 2. **x402 & MPP egress proxy:** Intercept HTTP `402`, call `POST /v1/authorize` before signing, derive deterministic EIP-3009 nonces from `idempotency_key`, and record `delivery` on commit.
 3. **MCP tool wrapper:** Wrap paid MCP tools with automatic `authorize / commit / release`.
 4. **Postgres / Redis storage backend** for multi-replica authorizers.
 
-## v0.3 (Profiles)
+## v0.4 (Profiles)
 - **`+Approvals` reference flow:** Out-of-band webhook/mobile approval handler bound to `action_hash`, plus conformance tests.
 - **`+Treasury` worker:** Balance poller + idempotent auto top-up within daily draw caps and dollar-stable floor, plus conformance tests.
 - **`+Breakers`:** Session-scoped repeat-call and spend-velocity circuit breakers.

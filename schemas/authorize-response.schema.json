@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://agentmoneyframework.org/schemas/v0.1/authorize-response.schema.json",
+  "$id": "https://agentmoneyframework.org/schemas/v0.2/authorize-response.schema.json",
   "title": "AMF Authorize Response",
   "type": "object",
   "additionalProperties": false,
@@ -67,6 +67,51 @@
     "action_hash": {
       "type": "string",
       "pattern": "^[a-f0-9]{64}$"
+    },
+    "budget_state": {
+      "enum": [
+        "normal",
+        "warn",
+        "soft_stop",
+        "hard_stop"
+      ]
+    },
+    "budget_low": {
+      "type": "boolean"
+    },
+    "runway_seconds": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "reserve_remaining_minor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "locked_fx_rate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "numerator",
+        "denominator",
+        "unit_of_account"
+      ],
+      "properties": {
+        "numerator": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "denominator": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "unit_of_account": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     }
   }
 }

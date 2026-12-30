@@ -17,7 +17,7 @@
   "scale": 6,
   "mandate_id": "pol_default_dev",
   "mandate_check": "holds",
-  "policy_version": "0.1",
+  "policy_version": "0.2",
   "delivery": "not_applicable",
   "remaining_after": {
     "session": 4750000,
@@ -26,5 +26,8 @@
     "org_month": 89750000
   },
   "prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
-  "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  "hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "authorizer_id": "authz_primary_01",
+  "purpose": "work",
+  "budget_state": "normal"
 }

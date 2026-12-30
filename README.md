@@ -36,7 +36,7 @@ Requires Node.js >= 24 (uses built-in `node:sqlite`; zero runtime dependencies).
 # Install dev dependencies (Ajv for Draft 2020-12 schema validation)
 npm install
 
-# Validate all JSON Schemas & examples, then run the 12-test Core conformance suite
+# Validate all JSON Schemas & examples, then run the 22-test Core conformance suite
 npm run test:all
 ```
 
@@ -59,13 +59,13 @@ node conformance/run.mjs http://127.0.0.1:8787
 
 | Path | Contents |
 |---|---|
-| `SPEC.md` | Normative v0.1 specification (RFC 2119/8174), hold state machine, threat model, optional profiles. |
+| `SPEC.md` | Normative v0.2 specification (RFC 2119/8174), hold state machine, threat model, optional profiles. |
 | `schemas/` | Draft 2020-12 JSON Schemas (`policy`, `receipt`, `authorize-request`, `authorize-response`, `error`) + `validate.mjs`. |
 | `examples/` | Validated example JSON documents for every schema. |
 | `reference/` | Minimal Core authorizer (`authorizer.mjs`, SQLite) and thin OpenAI proxy (`openai-proxy.mjs`). |
 | `conformance/` | Runnable Core conformance test suite (`run.mjs`) for any authorizer implementation. |
 | `SIGNALS.md` | 39 verified Nov–Dec 2026 friction signals and ranked themes. |
-| `ROADMAP.md` | Next milestones (v0.2 adapters, `+Approvals`, `+Treasury`). |
+| `ROADMAP.md` | Next milestones (v0.3 adapters, `+Approvals`, `+Treasury` worker). |
 
 ---
 
@@ -77,6 +77,6 @@ node conformance/run.mjs http://127.0.0.1:8787
 
 ## Status & Contributing
 
-**Status:** v0.1 draft. The Core protocol, Draft 2020-12 schemas, reference authorizer + OpenAI proxy, and 12-test conformance suite are implemented and passing locally. Field names and profiles may evolve based on feedback.
+**Status:** v0.2 draft. The Core protocol, Draft 2020-12 schemas, reference authorizer + OpenAI proxy, and 22-test conformance suite are implemented and passing locally. Field names and profiles may evolve based on feedback.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under [Apache-2.0](LICENSE).
