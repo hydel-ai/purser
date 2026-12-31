@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/hydel-ai/purser/main/schemas/authorize-request.schema.json",
+  "title": "Purser Authorize Request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "idempotency_key",
+    "session_id",
+    "agent_id",
+    "principal_id",
+    "rail",
+    "estimated_max_minor",
+    "asset"
+  ],
+  "properties": {
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "parent_session_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "agent_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "principal_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "rail": {
+      "enum": [
+        "llm",
+        "tool",
+        "x402",
+        "mpp",
+        "card",
+        "prepaid_topup",
+        "allowance",
+        "treasury",
+        "gpu",
+        "system"
+      ]
+    },
+    "payee": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "estimated_max_minor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "asset": {
+      "type": "string",
+      "pattern": "^([A-Z]{3}|[A-Z0-9]+:[a-z0-9-]+:[a-zA-Z0-9._-]+)$"
+    },
+    "scale": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18
+    },
+    "ttl_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400
+    },
+    "agent_cap_minor": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional lower cap requested by the agent. Implementations MUST ignore values above operator policy."
+    },
+    "action_kind": {
+      "enum": [
+        "spend",
+        "allowance",
+        "subscription"
+      ],
+      "default": "spend"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "purpose": {
+      "enum": [
+        "work",
+        "checkpoint",
+        "shutdown"
+      ],
+      "default": "work",
+      "description": "Spend intent class. Only 'checkpoint' or 'shutdown' may draw from shutdown_reserve_minor during soft_stop."
+    },
+    "allowance_expires_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Optional expiry timestamp for action_kind='allowance' grants."
+    }
+  }
+}

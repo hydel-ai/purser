@@ -1,0 +1,92 @@
+{
+  "version": "0.3",
+  "policy_id": "pol_default_dev",
+  "unit_of_account": "USD",
+  "scale": 6,
+  "assets": {
+    "USD": {
+      "scale": 6,
+      "rate_to_unit_numerator": 1,
+      "rate_to_unit_denominator": 1
+    },
+    "USDC:eip155:8453": {
+      "scale": 6,
+      "rate_to_unit_numerator": 1,
+      "rate_to_unit_denominator": 1
+    }
+  },
+  "fail_closed": true,
+  "require_session_id": true,
+  "allow_metered_overage": true,
+  "defaults": {
+    "per_payment_minor": 1000000,
+    "per_session_minor": 5000000,
+    "per_day_minor": 20000000,
+    "period_window": "rolling",
+    "count_outstanding_allowances": true,
+    "low_budget_threshold_pct": 20,
+    "low_runway_seconds": 300,
+    "shutdown_reserve_minor": 250000
+  },
+  "org": {
+    "per_month_minor": 90000000,
+    "period_window": "calendar"
+  },
+  "principals": {
+    "user_alice": {
+      "per_day_minor": 20000000,
+      "per_month_minor": 50000000,
+      "period_window": "rolling"
+    }
+  },
+  "agents": {
+    "coding_agent_1": {
+      "per_day_minor": 10000000,
+      "period_window": "rolling"
+    }
+  },
+  "reservations": {
+    "default_lease_seconds": 120,
+    "max_lease_seconds": 600,
+    "unknown_cost": "refuse"
+  },
+  "recipients": {
+    "mode": "allowlist",
+    "allow": [
+      "api.openai.com",
+      "api.anthropic.com",
+      "0x1111111111111111111111111111111111111111"
+    ],
+    "lookalike_check": true,
+    "trust_history": false
+  },
+  "breakers": {
+    "scope": "session",
+    "identical_call_threshold": 4,
+    "velocity_minor_per_minute": 3000000,
+    "mode": "block"
+  },
+  "treasury": {
+    "enabled": false,
+    "reserve_floor_stable_minor": 100000000,
+    "max_draw_per_day_minor": 50000000,
+    "on_insufficient_reserve": "refuse_and_alert",
+    "targets": [
+      {
+        "rail_account": "openrouter:org_primary",
+        "funding_path": "mpp_credits",
+        "low_threshold_minor": 10000000,
+        "topup_amount_minor": 25000000,
+        "max_topup_per_day_minor": 50000000,
+        "max_balance_minor": 100000000
+      }
+    ]
+  },
+  "kill_switch": {
+    "all": false,
+    "paused_sessions": [],
+    "paused_agents": [],
+    "paused_principals": []
+  },
+  "refund_crediting": "operator_approval"
+}

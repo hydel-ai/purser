@@ -1,0 +1,138 @@
+{
+  "total": 16,
+  "pass": 16,
+  "fail_bug": 0,
+  "fail": 0,
+  "spec_gap": 0,
+  "real_llm_usd_spent": 0.000003,
+  "results": [
+    {
+      "id": "EC-02",
+      "name": "Metered LLM overage past session cap",
+      "expected": "Commit records $6 actual (overage $2), remaining=0, next authorize refused",
+      "actual": "commit=200 overage=2000000 rem=0",
+      "outcome": "PASS",
+      "note": "Single-call overshoot is possible on metered rails when estimate << actual; spec allows it when allow_metered_overage=true"
+    },
+    {
+      "id": "EC-03",
+      "name": "Fixed-price rail overage rejected",
+      "expected": "409 overage_not_allowed",
+      "actual": "status=409 code=overage_not_allowed",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-07",
+      "name": "Retry commit after lost response",
+      "expected": "Idempotent 200 OK, committed=100k once",
+      "actual": "c1=200 c2=200 committed=100000",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-08",
+      "name": "Late commit after hold expiry accepted as committed_late",
+      "expected": "status=committed_late and ledger_committed=300000",
+      "actual": "rail_charged=300000 commit=200 (committed_late) ledger_committed=300000",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-09",
+      "name": "Double reporting via commit + /v1/report with same idempotency_key",
+      "expected": "Deduplicated so committed=200k, not 400k",
+      "actual": "report_status=200 ledger_committed=200000",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-10",
+      "name": "Card purchase followed by partial refund (operator_approval)",
+      "expected": "agent=403, refund=201 pending_approval, approve=200 -> committed=600k",
+      "actual": "agent=403 refund=201(pending_approval) approve=200 committed=600000",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-14/15",
+      "name": "Sub-agent inheritance & cross-principal hijack defense",
+      "expected": "Same-principal child blocked (403 over_per_session); cross-principal child isolated (201 on bob's own bucket)",
+      "actual": "same_princ=403(over_per_session) cross_princ=201",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-16",
+      "name": "Multi-scope atomicity (org cap tighter than session cap)",
+      "expected": "403 over_per_org and 0 held in session",
+      "actual": "status=403(over_per_org) session_held=0",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-17/18",
+      "name": "GPU hourly pod uses /extend + /checkpoint + idempotent top-up",
+      "expected": "extend=200, checkpoint=200 (2M), duplicate top-up deduplicated (t1=201, t2=200)",
+      "actual": "ext=200(granted=4000000) cp=200(2000000) topups=1 t1=201 t2=200",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-17B",
+      "name": "GPU job graceful sequence: warn -> soft_stop -> checkpoint on reserve -> hard_stop",
+      "expected": "warn(budget_low=true) -> soft_stop(checkpoint_allowed=true) -> checkpoint=201 -> hard_stop=403",
+      "actual": "warn=true(soft_stop) soft=403(budget_soft_stop) cp=201 hard=403(budget_hard_stop)",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-23",
+      "name": "Per-authorizer_id receipt chains isolate multi-instance copies cleanly",
+      "expected": "Distinct authorizer_id & receipt_id, valid independent seq=1 chains",
+      "actual": "ids=authz_inst_a/authz_inst_b rcpts=rcpt_authz_inst_a_000001/rcpt_authz_inst_b_000001",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-24",
+      "name": "Idempotency key reused across two different sessions",
+      "expected": "409 idempotency_conflict",
+      "actual": "r1=201 r2=409(idempotency_conflict)",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-25",
+      "name": "Kill switch during in-flight hold",
+      "expected": "New authorize 403 kill_switch; in-flight hold commits cleanly (200)",
+      "actual": "nextAuth=403(kill_switch) inflightCommit=200",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-28/30",
+      "name": "x402 look-alike blocked & non-delivery after settlement recorded",
+      "expected": "lookalike -> 403 recipient_lookalike; non-delivery -> committed with delivery=not_delivered",
+      "actual": "lookalike=403(recipient_lookalike) non_delivery_commit=200",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "EC-20",
+      "name": "Authorizer outage -> proxy fails closed with 503 ledger_unavailable",
+      "expected": "503 { code: ledger_unavailable }",
+      "actual": "status=503 err={\"error\":\"service_unavailable\",\"code\":\"ledger_unavailable\",\"retry\":\"do_not_retry",
+      "outcome": "PASS",
+      "note": ""
+    },
+    {
+      "id": "REAL-05",
+      "name": "Live OpenRouter call verifies proxy max_tokens derivation from dollar grant",
+      "expected": "200 OK, derived max_tokens clamped <= 85 from 50 micro-USD grant, completion_tokens <= derived",
+      "actual": "status=200 derived_max_tokens=78 completion_tokens=1 committed_micro=3 cost_usd=0.000003",
+      "outcome": "PASS",
+      "note": ""
+    }
+  ]
+}

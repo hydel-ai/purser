@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/hydel-ai/purser/main/schemas/error.schema.json",
+  "title": "Purser Error / Refusal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "error",
+    "code",
+    "retry",
+    "message"
+  ],
+  "properties": {
+    "error": {
+      "enum": [
+        "budget_refused",
+        "invalid_request",
+        "conflict",
+        "service_unavailable"
+      ]
+    },
+    "code": {
+      "enum": [
+        "over_per_payment",
+        "over_per_session",
+        "over_per_principal",
+        "over_per_agent",
+        "over_per_day",
+        "over_per_month",
+        "over_per_org",
+        "over_per_rail",
+        "loop_detected",
+        "anomaly_hold",
+        "approval_required",
+        "approval_denied",
+        "owner_paused",
+        "kill_switch",
+        "recipient_not_allowed",
+        "recipient_lookalike",
+        "cost_unknown",
+        "unsupported_asset",
+        "session_required",
+        "ledger_unavailable",
+        "duplicate_intent",
+        "idempotency_conflict",
+        "invalid_state_transition",
+        "overage_not_allowed",
+        "do_not_retry",
+        "budget_soft_stop",
+        "budget_hard_stop",
+        "unauthorized_caller",
+        "refund_exceeds_committed",
+        "grant_too_small"
+      ]
+    },
+    "retry": {
+      "enum": [
+        "do_not_retry",
+        "retry_after",
+        "wait_for_approval",
+        "fix_request"
+      ]
+    },
+    "scope": {
+      "enum": [
+        "payment",
+        "session",
+        "principal",
+        "agent",
+        "day",
+        "month",
+        "org",
+        "rail",
+        "recipient",
+        "system"
+      ]
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "limit_minor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "remaining_minor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "asset": {
+      "type": "string"
+    },
+    "scale": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18
+    },
+    "retry_after_seconds": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "receipt_id": {
+      "type": "string"
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1
+    },
+    "budget_state": {
+      "enum": [
+        "normal",
+        "warn",
+        "soft_stop",
+        "hard_stop"
+      ]
+    },
+    "checkpoint_allowed": {
+      "type": "boolean"
+    },
+    "reserve_remaining_minor": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}

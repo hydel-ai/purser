@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/hydel-ai/purser/main/schemas/authorize-response.schema.json",
+  "title": "Purser Authorize Response",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "hold_id",
+    "status",
+    "idempotency_key",
+    "session_id",
+    "granted_minor",
+    "asset",
+    "scale",
+    "expires_at",
+    "remaining",
+    "receipt_id",
+    "action_hash"
+  ],
+  "properties": {
+    "hold_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "held",
+        "pending"
+      ]
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "granted_minor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "asset": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scale": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "remaining": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "receipt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "action_hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "budget_state": {
+      "enum": [
+        "normal",
+        "warn",
+        "soft_stop",
+        "hard_stop"
+      ]
+    },
+    "budget_low": {
+      "type": "boolean"
+    },
+    "runway_seconds": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "reserve_remaining_minor": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "locked_fx_rate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "numerator",
+        "denominator",
+        "unit_of_account"
+      ],
+      "properties": {
+        "numerator": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "denominator": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "unit_of_account": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}
