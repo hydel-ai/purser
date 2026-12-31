@@ -8,6 +8,7 @@
  */
 import http from "node:http";
 import crypto from "node:crypto";
+import { resolveOperatorToken } from "./env.mjs";
 import { createRunpodStore } from "./runpod-store.mjs";
 
 export const DEFAULT_GPU_PRICE_TABLE_USD = {
@@ -122,11 +123,12 @@ export function createRunpodProxy({
   balanceCapUsd = null,
   meterIntervalMs = 5_000,
   webhookUrl = "",
-  operatorToken = "purser_operator_dev_token",
+  operatorToken,
   fetchImpl = globalThis.fetch,
   nowFn = () => Date.now(),
   autoMeter = true
 } = {}) {
+  operatorToken = resolveOperatorToken(operatorToken);
   const store = createRunpodStore({ dbPath: storePath });
   const softMinutes = softStopRunwayMinutes ?? Math.max(1, Math.floor(warnRunwayMinutes / 2));
   let meterTimer = null;
@@ -687,7 +689,7 @@ export function createRunpodProxy({
   }
 
   return {
-    server, store, start, close, meterOnce, recover, hardStopPod,
+    server, store, start, close, meterOnce, recover, hardStopPod, operatorToken,
     estimateGrantMinor: (args) => estimateGrantMinor({ priceTable, maxCostPerHrUsd, maxDurationSeconds, ...args }),
     config: {
       authorizerUrl, upstreamUrl, maxDurationSeconds, warnRunwayMinutes,
@@ -713,8 +715,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     hardStopAction: getArg("--hard-stop", process.env.PURSER_RUNPOD_HARD_STOP || "terminate"),
     balanceCapUsd: process.env.PURSER_RUNPOD_BALANCE_CAP_USD ? Number(process.env.PURSER_RUNPOD_BALANCE_CAP_USD) : null,
     webhookUrl: process.env.PURSER_CHECKPOINT_WEBHOOK || "",
-    operatorToken: process.env.PURSER_OPERATOR_TOKEN || "purser_operator_dev_token"
+    operatorToken: process.env.PURSER_OPERATOR_TOKEN || process.env.AMF_OPERATOR_TOKEN
   });
   const { address } = await proxy.start(Number(getArg("--port", "8789")));
   console.log(`Purser RunPod proxy on http://${address.address}:${address.port}`);
+  console.log(`Operator token: ${proxy.operatorToken}`);
 }

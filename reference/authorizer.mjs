@@ -1,12 +1,11 @@
 #!/usr/bin/env node
-import { envVar } from "./env.mjs";
+import { envVar, resolveOperatorToken } from "./env.mjs";
 import http from "node:http";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { createStorage } from "./storage/index.mjs";
 
 const GENESIS_HASH = "0".repeat(64);
-const DEFAULT_OPERATOR_TOKEN = "purser_operator_dev_token";
 
 export function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -63,8 +62,9 @@ export function createAuthorizer({
   databaseUrl = envVar("DATABASE_URL"),
   schema,
   authorizerId,
-  operatorToken = DEFAULT_OPERATOR_TOKEN
-}) {
+  operatorToken
+} = {}) {
+  operatorToken = resolveOperatorToken(operatorToken);
   if (!policy || !policy.version || !policy.unit_of_account || policy.scale === undefined || !policy.defaults) {
     throw new Error("Invalid policy: missing required fields");
   }
@@ -1488,8 +1488,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const dbPath = getArg("--db", ":memory:");
   const databaseUrl = getArg("--database-url", envVar("DATABASE_URL"));
   const authorizerId = getArg("--id", undefined);
+  const operatorToken = getArg("--operator-token", envVar("OPERATOR_TOKEN"));
   const policy = JSON.parse(fs.readFileSync(policyPath, "utf8"));
-  const auth = createAuthorizer({ policy, dbPath, databaseUrl, authorizerId });
+  const auth = createAuthorizer({ policy, dbPath, databaseUrl, authorizerId, operatorToken });
   const { address } = await auth.startServer(port);
   console.log(`Purser v0.3 authorizer (${auth.authorizer_id}, storage=${auth.storage.kind}) listening on http://${address.address}:${address.port}`);
+  console.log(`Operator token: ${auth.operatorToken}`);
 }

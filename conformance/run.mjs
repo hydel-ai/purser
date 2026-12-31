@@ -22,10 +22,12 @@ let baseUrl = args.find((a) => /^https?:\/\//.test(a));
 
 let cleanup = async () => {};
 let proxyUrl = null;
+let operatorBearer = process.env.PURSER_OPERATOR_TOKEN || process.env.AMF_OPERATOR_TOKEN || "";
 
 if (spawnMode && !baseUrl) {
   const policy = JSON.parse(fs.readFileSync(path.join(root, "examples/policy.json"), "utf8"));
   const authorizer = createAuthorizer({ policy, dbPath: ":memory:" });
+  operatorBearer = authorizer.operatorToken;
   const { server, address } = await authorizer.startServer(0, "127.0.0.1");
   baseUrl = `http://127.0.0.1:${address.port}`;
 
@@ -38,6 +40,11 @@ if (spawnMode && !baseUrl) {
     await new Promise((r) => server.close(r));
     authorizer.db.close();
   };
+}
+
+if (!operatorBearer) {
+  console.error("Set PURSER_OPERATOR_TOKEN when pointing conformance at an external authorizer.");
+  process.exit(1);
 }
 
 async function post(p, body, headers = {}) {
@@ -386,7 +393,7 @@ try {
 
   await test("11. append-only receipt hash chain & schema validation", async () => {
     // Full-ledger listing is operator-authenticated (agents must pass session_id).
-    const r = await get("/v1/receipts", { Authorization: "Bearer purser_operator_dev_token" });
+    const r = await get("/v1/receipts", { Authorization: `Bearer ${operatorBearer}` });
     assert.equal(r.status, 200);
     const list = r.json.receipts;
     assert.ok(list.length >= 10, "expected receipts to be recorded");
@@ -563,7 +570,7 @@ try {
     assert.equal((await agentAttempt.json()).code, "unauthorized_caller");
 
     // Operator refund in default operator_approval mode -> pending_approval (budget NOT credited yet)
-    const opHeaders = { "Content-Type": "application/json", Authorization: "Bearer purser_operator_dev_token" };
+    const opHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${operatorBearer}` };
     const r1 = await fetch(`${baseUrl}/v1/refunds`, {
       method: "POST",
       headers: opHeaders,
@@ -604,7 +611,7 @@ try {
     });
     const ar = await autoAuth.recordRefund(
       { idempotency_key: "auto_r_" + uid(), hold_id: ah.body.hold_id, amount_minor: 200000 },
-      { authorization: "Bearer purser_operator_dev_token" }
+      { authorization: `Bearer ${autoAuth.operatorToken}` }
     );
     assert.equal(ar.status, 201);
     assert.equal(ar.body.credit_status, "credited");

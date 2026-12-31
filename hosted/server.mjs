@@ -7,7 +7,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { envVar } from "../reference/env.mjs";
+import { envVar, resolveOperatorToken } from "../reference/env.mjs";
 import { createAuthorizer } from "../reference/authorizer.mjs";
 import { createOpenAIProxy } from "../reference/openai-proxy.mjs";
 import { createRunpodProxy } from "../reference/runpod-proxy.mjs";
@@ -62,7 +62,7 @@ export async function createHostedService(options = {}) {
   policy.recipients = policy.recipients || { mode: "allowlist", allow: [] };
   policy.recipients.allow = [...new Set([...(policy.recipients.allow || []), "api.runpod.io"])];
 
-  const operatorToken = options.operatorToken || envVar("OPERATOR_TOKEN") || "purser_operator_dev_token";
+  const operatorToken = resolveOperatorToken(options.operatorToken);
   const databaseUrl = options.databaseUrl || envVar("DATABASE_URL") || "";
   const dataDir = path.join(root, "hosted-data");
   fs.mkdirSync(dataDir, { recursive: true });

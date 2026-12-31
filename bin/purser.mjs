@@ -35,6 +35,7 @@ console.log(`  Dashboard  ${base}/`);
 console.log(`  OpenAI     ${base}/openai/v1`);
 console.log(`  RunPod     ${base}/runpod/graphql`);
 console.log(`  Budget     $20 / session (edit examples/policy-benten.json)`);
+console.log(`  Operator   ${svc.operatorToken}`);
 console.log("");
 console.log("  Next — point your agent at the proxy and add a session header:");
 console.log("");
