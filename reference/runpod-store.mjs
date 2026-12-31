@@ -53,6 +53,26 @@ const SCHEMA = `
     next_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS pending_launches (
+    tag TEXT PRIMARY KEY,
+    hold_id TEXT NOT NULL,
+    hold_token TEXT,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    estimated_hourly REAL,
+    gpu_type_id TEXT,
+    duration_seconds INTEGER,
+    granted_minor INTEGER,
+    budget_state TEXT,
+    balance_floor_minor INTEGER,
+    bal_cap REAL,
+    clean_misses INTEGER NOT NULL DEFAULT 0,
+    first_clean_miss_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+  );
 `;
 
 function hydrate(row) {
@@ -202,6 +222,71 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     db.prepare("DELETE FROM pending_stops WHERE pod_id = ?").run(podId);
   }
 
+  function upsertPendingLaunch(row) {
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO pending_launches (
+        tag, hold_id, hold_token, session_id, agent_id, principal_id,
+        estimated_hourly, gpu_type_id, duration_seconds, granted_minor, budget_state,
+        balance_floor_minor, bal_cap, clean_misses, first_clean_miss_at_ms,
+        created_at_ms, updated_at_ms
+      ) VALUES (
+        @tag, @hold_id, @hold_token, @session_id, @agent_id, @principal_id,
+        @estimated_hourly, @gpu_type_id, @duration_seconds, @granted_minor, @budget_state,
+        @balance_floor_minor, @bal_cap, @clean_misses, @first_clean_miss_at_ms,
+        @created_at_ms, @updated_at_ms
+      )
+      ON CONFLICT(tag) DO UPDATE SET
+        clean_misses = excluded.clean_misses,
+        first_clean_miss_at_ms = excluded.first_clean_miss_at_ms,
+        updated_at_ms = excluded.updated_at_ms
+    `).run({
+      tag: row.tag,
+      hold_id: row.holdId,
+      hold_token: row.holdToken || null,
+      session_id: row.sessionId,
+      agent_id: row.agentId,
+      principal_id: row.principalId,
+      estimated_hourly: row.estimatedHourly ?? null,
+      gpu_type_id: row.gpuTypeId || null,
+      duration_seconds: row.duration ?? null,
+      granted_minor: row.grantedMinor ?? null,
+      budget_state: row.budgetState || "normal",
+      balance_floor_minor: row.balanceFloor ?? null,
+      bal_cap: row.balCap ?? null,
+      clean_misses: row.cleanMisses ?? 0,
+      first_clean_miss_at_ms: row.firstCleanMissAtMs ?? null,
+      created_at_ms: row.createdAtMs ?? now,
+      updated_at_ms: now
+    });
+  }
+
+  function listPendingLaunches() {
+    return db.prepare("SELECT * FROM pending_launches").all().map((r) => ({
+      tag: r.tag,
+      holdId: r.hold_id,
+      holdToken: r.hold_token,
+      sessionId: r.session_id,
+      agentId: r.agent_id,
+      principalId: r.principal_id,
+      estimatedHourly: r.estimated_hourly,
+      gpuTypeId: r.gpu_type_id,
+      duration: r.duration_seconds,
+      grantedMinor: r.granted_minor,
+      budgetState: r.budget_state,
+      balanceFloor: r.balance_floor_minor,
+      balCap: r.bal_cap,
+      cleanMisses: r.clean_misses,
+      firstCleanMissAtMs: r.first_clean_miss_at_ms,
+      createdAtMs: r.created_at_ms,
+      key: "" // never persisted
+    }));
+  }
+
+  function deletePendingLaunch(tag) {
+    db.prepare("DELETE FROM pending_launches WHERE tag = ?").run(tag);
+  }
+
   return {
     db,
     upsertPod,
@@ -215,6 +300,9 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     upsertPendingStop,
     listPendingStops,
     deletePendingStop,
+    upsertPendingLaunch,
+    listPendingLaunches,
+    deletePendingLaunch,
     close: () => db.close()
   };
 }
