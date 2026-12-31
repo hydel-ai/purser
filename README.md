@@ -2,55 +2,72 @@
 
 **Hold money before an AI agent spends it. Meter while it runs. Warn, then stop.**
 
-Purser is a small HTTP+JSON spend-authorization protocol (and a Node reference implementation) that sits in front of rails like OpenAI and RunPod. Before spend, the client calls `authorize` and gets a hold. After spend it `commit`s (or `release`s). Budgets are integer micro-USD across session/agent/principal scopes, with `warn → soft_stop → hard_stop` so prepaid GPU jobs can checkpoint before the account drains.
+Purser is a spend-authorization protocol and hosted product: project API keys, an OpenAI proxy, a RunPod GraphQL proxy, and a dashboard for budgets, holds, receipts, and warn → soft_stop → hard_stop. Upstream provider keys stay pass-through — Purser never stores them.
 
 It is **not** a payment rail, custody, or settlement system.
 
-## Five-minute quickstart
+## Five-minute quickstart (local product)
 
 ```bash
 npm install
-npm run start:hosted          # dashboard + authorizer + OpenAI + RunPod on :8790
-npm run test:all              # schemas + conformance + mocked RunPod suite
+npm run start:hosted          # Next.js product on :3000 (local dev auth if OAuth unset)
+npm run test:all              # schemas + conformance + RunPod mocks + product tests
 ```
 
-Open [http://127.0.0.1:8790/](http://127.0.0.1:8790/). Operator token (kill/extend): `purser_operator_dev_token`.
+Open [http://localhost:3000/](http://localhost:3000/). Without OAuth secrets, the login page shows **Local dev mode** — continue as Dev User, create a project, copy the API key (shown once).
 
 | Path | Role |
 |---|---|
-| `/v1/*` | Authorizer |
-| `/openai/v1/chat/completions` | OpenAI proxy |
-| `/runpod/graphql` | RunPod GraphQL proxy |
+| `/projects` | Dashboard (session required) |
+| `/api/v1/*` | Authorizer (project API key) |
+| `/api/openai/*` | OpenAI proxy |
+| `/api/runpod/graphql` | RunPod GraphQL proxy |
 
-## Benten / RunPod (two lines)
+Legacy single-process demo (no multi-tenant auth): `npm run start:hosted-legacy`.
 
-Keep your RunPod key. Change the URL and add a session header:
+## Connect an agent (two lines)
+
+Change the base URL and add `X-Purser-Key` (snippets are also on the project page):
 
 ```python
-GQL_URL = "http://127.0.0.1:8790/runpod/graphql"  # was https://api.runpod.io/graphql
+GQL_URL = "http://localhost:3000/api/runpod/graphql"
+PURSER_KEY = "psk_…"
 
 def gql(query, variables=None):
     return requests.post(GQL_URL, headers={
-        "Authorization": f"Bearer {RUNPOD_API_KEY}",
+        "Authorization": f"Bearer {RUNPOD_API_KEY}",  # your key — pass-through
+        "X-Purser-Key": PURSER_KEY,
         "Content-Type": "application/json",
-        "User-Agent": "benten-test/1.0",
-        "X-Agent-Session": SESSION_ID,   # add this
+        "X-Agent-Session": SESSION_ID,
         "X-Agent-Id": "benten",
         "X-Agent-Principal": "benten_owner",
     }, json={"query": query, "variables": variables or {}}, timeout=60).json()
 ```
 
-Launches are authorized before `podFindAndDeployOnDemand`; failed launches release the hold (fallback GPUs re-authorize). Runtime is metered from `uptimeInSeconds × costPerHr`. Default **10 minutes** of runway → warn; hard_stop calls **`podTerminate`**. Poll `GET /runpod/v1/runpod/status?session_id=…` for signals. See `examples/benten_runpod_ctl.py` and `examples/policy-benten.json`.
+## Auth & secrets (hosted)
+
+Sign-in uses **Auth.js** (GitHub / Google). Session secret is created at runtime and stored in the product DB.
+
+| Env | Required to go live |
+|---|---|
+| `DATABASE_URL` | Set by the host when the app declares Postgres |
+| `AUTH_GITHUB_ID` / `AUTH_GITHUB_SECRET` | GitHub OAuth app |
+| `AUTH_GOOGLE_ID` / `AUTH_GOOGLE_SECRET` | Google OAuth client |
+| `AUTH_SECRET` | Optional override; otherwise auto-generated in DB |
+
+Without OAuth secrets the app boots in clearly labeled **local dev mode** (`PURSER_DEV_AUTH` defaults on when OAuth is missing).
 
 ## Repo map
 
 | Path | What |
 |---|---|
 | `SPEC.md` | Protocol (Core + RunPod adapter) |
+| `app/` + `lib/` | Hosted product (Auth.js, projects, keys, dashboard) |
 | `reference/` | Authorizer, SQLite/Postgres, OpenAI + RunPod proxies |
-| `hosted/` | One-process service + dashboard |
+| `hosted/server.mjs` | Legacy one-process demo |
 | `conformance/` | Core conformance suite |
 | `testing/runpod/` | Mocked RunPod tests (no real pods / $) |
+| `testing/product/` | Key auth, tenant isolation, session gate |
 | `ROADMAP.md` | Next / deferred |
 
 Apache-2.0. Unrelated to the npm package `purser` (Colony wallet). Env vars use `PURSER_*` (legacy `AMF_*` fallback for one version).

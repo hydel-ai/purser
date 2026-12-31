@@ -1,18 +1,23 @@
 {
   "name": "@hydel-ai/purser",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "Open spend-authorization protocol, JSON Schemas, Core reference implementation, and conformance suite for AI agents interacting with money.",
   "license": "Apache-2.0",
   "scripts": {
     "validate-schemas": "node schemas/validate.mjs",
+    "dev": "next dev -H 0.0.0.0 -p 3000",
+    "build": "next build && node scripts/migrate.mjs",
+    "start": "next start -H 0.0.0.0 -p ${PORT:-3000}",
     "start:authorizer": "node reference/authorizer.mjs --policy examples/policy.json --port 8787",
     "start:proxy": "node reference/openai-proxy.mjs --authorizer http://127.0.0.1:8787 --port 8788",
     "start:runpod": "node reference/runpod-proxy.mjs --authorizer http://127.0.0.1:8787 --port 8789",
-    "start:hosted": "node hosted/server.mjs",
+    "start:hosted": "next dev -H 0.0.0.0 -p 3000",
+    "start:hosted-legacy": "node hosted/server.mjs",
     "test:conformance": "node conformance/run.mjs",
-    "test:all": "node schemas/validate.mjs && node conformance/run.mjs --spawn && node testing/runpod/test-runpod-adapter.mjs",
+    "test:product": "node testing/product/test-product.mjs",
+    "test:all": "node schemas/validate.mjs && node conformance/run.mjs --spawn && node testing/runpod/test-runpod-adapter.mjs && node testing/product/test-product.mjs",
     "test:runpod": "node testing/runpod/test-runpod-adapter.mjs",
     "test:postgres": "node testing/test-postgres.mjs",
     "test:crash": "node testing/test-crash.mjs"
@@ -20,10 +25,16 @@
   "devDependencies": {
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
-    "embedded-postgres": "^19.0.0-beta.20"
+    "embedded-postgres": "^19.0.0-beta.20",
+    "playwright-core": "^1.66.1"
   },
   "dependencies": {
-    "pg": "^8.23.1"
+    "@electric-sql/pglite": "^0.6.4",
+    "next": "^15.5.31",
+    "next-auth": "^5.0.0-beta.25",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "homepage": "https://github.com/hydel-ai/purser",
   "repository": {

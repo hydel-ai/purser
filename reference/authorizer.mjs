@@ -61,6 +61,7 @@ export function createAuthorizer({
   policy,
   dbPath = ":memory:",
   databaseUrl = envVar("DATABASE_URL"),
+  schema,
   authorizerId,
   operatorToken = DEFAULT_OPERATOR_TOKEN
 }) {
@@ -69,7 +70,7 @@ export function createAuthorizer({
   }
 
   const instanceId = authorizerId || "authz_" + crypto.randomBytes(6).toString("hex");
-  const storage = createStorage({ databaseUrl, dbPath });
+  const storage = createStorage({ databaseUrl, dbPath, schema });
 
   async function appendReceipt(tx, fields, pendingExports) {
     await tx.lockScopes([`receipt_chain:${instanceId}`]);

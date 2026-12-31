@@ -464,3 +464,15 @@ When `X-Agent-Balance-Cap-Usd` (or proxy config `balanceCapUsd`) is set, the fir
 
 ### 15.6 Pass-through
 Read-only queries (`myself`, `pod`, `gpuTypes`, etc.) and non-launch mutations the proxy does not special-case MUST be forwarded unchanged (aside from metering side effects on status responses).
+
+---
+
+## 16. Hosted Product (Informative — v0.5)
+
+The reference hosted product (`app/` + `lib/`) is a multi-tenant control plane over Core + §15:
+
+1. **Sign-in:** Auth.js with GitHub and/or Google. Without OAuth client secrets the service boots in labeled local-dev credentials mode.
+2. **Projects:** Each user owns projects. Creating a project mints a project API key (`psk_…`), shown once, stored as SHA-256, revocable. Dashboard actions require the owner's session (project membership), not a shared operator token.
+3. **Proxies:** `/api/v1/*`, `/api/openai/*`, and `/api/runpod/*` require `X-Purser-Key` (or `Authorization: Bearer psk_…`). Upstream provider keys remain pass-through and MUST NOT be persisted.
+4. **Isolation:** Product rows are scoped by `project_id`. Each project runs an isolated authorizer ledger (SQLite file locally, or a dedicated Postgres schema when `DATABASE_URL` is set). A key or session for project A MUST NOT read or mutate project B.
+
