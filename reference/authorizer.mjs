@@ -1264,7 +1264,17 @@ export function createAuthorizer({
     }
   }
 
-  async function upsertBalance(balanceId, reqBody) {
+  async function upsertBalance(balanceId, reqBody, headers = {}) {
+    if (!checkOperatorAuth(headers)) {
+      return makeRefusal(null, {
+        status: 403,
+        error: "forbidden",
+        code: "unauthorized_caller",
+        retry: "do_not_retry",
+        scope: "system",
+        message: "POST /v1/balances is operator-authenticated only."
+      });
+    }
     const nowMs = Date.now();
     if (!reqBody || typeof reqBody.balance_minor !== "number" || !Number.isInteger(reqBody.balance_minor) || reqBody.balance_minor < 0) {
       return makeRefusal(null, { status: 400, error: "invalid_request", code: "cost_unknown", retry: "fix_request", scope: "system", message: "balance_minor must be a non-negative integer." });
@@ -1294,7 +1304,17 @@ export function createAuthorizer({
     };
   }
 
-  async function killSession(sessionId, reqBody) {
+  async function killSession(sessionId, reqBody, headers = {}) {
+    if (!checkOperatorAuth(headers)) {
+      return makeRefusal(null, {
+        status: 403,
+        error: "forbidden",
+        code: "unauthorized_caller",
+        retry: "do_not_retry",
+        scope: "system",
+        message: "POST /v1/sessions/{id}/kill is operator-authenticated only."
+      });
+    }
     const nowMs = Date.now();
     const reason = reqBody?.reason || "operator_kill";
     const pendingExports = [];
@@ -1431,9 +1451,9 @@ export function createAuthorizer({
       } else if (req.method === "POST" && /^\/v1\/refunds\/[^/]+\/approve$/.test(url.pathname)) {
         out = await approveRefund(decodeURIComponent(url.pathname.split("/")[3]), req.headers);
       } else if (req.method === "POST" && /^\/v1\/balances\/[^/]+$/.test(url.pathname)) {
-        out = await upsertBalance(decodeURIComponent(url.pathname.split("/")[3]), jsonBody);
+        out = await upsertBalance(decodeURIComponent(url.pathname.split("/")[3]), jsonBody, req.headers);
       } else if (req.method === "POST" && /^\/v1\/sessions\/[^/]+\/kill$/.test(url.pathname)) {
-        out = await killSession(decodeURIComponent(url.pathname.split("/")[3]), jsonBody);
+        out = await killSession(decodeURIComponent(url.pathname.split("/")[3]), jsonBody, req.headers);
       } else if (req.method === "GET" && /^\/v1\/sessions\/[^/]+\/budget$/.test(url.pathname)) {
         out = await getSessionBudget(decodeURIComponent(url.pathname.split("/")[3]), url.searchParams);
       } else if (req.method === "GET" && url.pathname === "/v1/receipts") {

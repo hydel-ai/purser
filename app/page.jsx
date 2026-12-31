@@ -54,8 +54,8 @@ const client = new OpenAI({
             <strong>Set a budget</strong>
             <p className="muted">
               Default is <span className="mono">$20 / session</span> in{" "}
-              <span className="mono">examples/policy-benten.json</span> (
-              <span className="mono">per_session_minor</span>). Edit and restart — or pass a policy file later.
+              <span className="mono">examples/policy-default.json</span> (
+              <span className="mono">per_session_minor</span>). Edit and restart.
             </p>
           </li>
         </ol>

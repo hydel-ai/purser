@@ -462,17 +462,15 @@ IETF `draft-xu-agent-spend-guardrails-00` defines a checkout-layer mandate envel
 ### 15.5 Balance-floor mode
 When `X-Agent-Balance-Cap-Usd` (or proxy config `balanceCapUsd`) is set, the first `myself { clientBalance }` observation MUST register `balance_floor_minor = clientBalance_minor - cap_minor` (e.g. cap $8 from $63.85 → floor $55.85). Subsequent metering MUST treat the floor as an additional stop constraint alongside the Purser session/agent budget.
 
-### 15.6 Pass-through
-Read-only queries (`myself`, `pod`, `gpuTypes`, etc.) and non-launch mutations the proxy does not special-case MUST be forwarded unchanged (aside from metering side effects on status responses).
+### 15.6 Allowlist pass-through
+Read-only queries on an allowlist (`myself`, `pod`, `pods`, `gpuTypes`, etc.) MAY be forwarded unchanged (aside from metering side effects on status responses). Launch and stop mutations are special-cased (§15.2–15.4). Any other GraphQL mutation MUST be refused (`operation_not_allowed`) and MUST NOT be forwarded.
 
 ---
 
-## 16. Hosted Product (Informative — v0.5)
+## 16. Local Hosted Stack & Public Demo (Informative — v0.5)
 
-The reference hosted product (`app/` + `lib/`) is a multi-tenant control plane over Core + §15:
-
-1. **Sign-in:** Auth.js with GitHub and/or Google. Without OAuth client secrets the service boots in labeled local-dev credentials mode.
-2. **Projects:** Each user owns projects. Creating a project mints a project API key (`psk_…`), shown once, stored as SHA-256, revocable. Dashboard actions require the owner's session (project membership), not a shared operator token.
-3. **Proxies:** `/api/v1/*`, `/api/openai/*`, and `/api/runpod/*` require `X-Purser-Key` (or `Authorization: Bearer psk_…`). Upstream provider keys remain pass-through and MUST NOT be persisted.
-4. **Isolation:** Product rows are scoped by `project_id`. Each project runs an isolated authorizer ledger (SQLite file locally, or a dedicated Postgres schema when `DATABASE_URL` is set). A key or session for project A MUST NOT read or mutate project B.
+1. **Zero-config local stack** (`npx @hydel-ai/purser` / `npm run start:hosted`): one process serves the dashboard, authorizer (`/v1/*`), OpenAI proxy (`/openai/v1/*`), and RunPod proxy (`/runpod/*`) with SQLite by default and `examples/policy-default.json`.
+2. **Operator token:** minted per process (or `PURSER_OPERATOR_TOKEN`). Printed at startup. Required for kill, balances, refunds, and pod kill/extend. Upstream provider keys remain pass-through and MUST NOT be persisted.
+3. **Public demo site** (`app/`): marketing simulation only. `/api/v1`, `/api/openai`, and `/api/runpod` MUST refuse with `demo_mode`. The live demo drives the real authorizer in memory with fake agents; it MUST NOT accept API keys or proxy real spend.
+4. **Hosted multi-tenant product** (Auth.js, projects, `psk_` keys) is deferred — see `ROADMAP.md`.
 

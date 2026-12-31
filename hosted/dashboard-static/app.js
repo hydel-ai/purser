@@ -30,9 +30,15 @@ async function loadBootstrap() {
   $("footerMeta").textContent = `Purser ${data.version}`;
   const origin = location.origin;
   $("quickstartCode").textContent =
-`GQL_URL = "${origin}/runpod/graphql"  # was https://api.runpod.io/graphql
-# + header X-Agent-Session: SESSION_ID
-# GET ${origin}/runpod/v1/runpod/status?session_id=SESSION_ID`;
+`# OpenAI SDK
+base_url = "${origin}/openai/v1"
+default_headers = {"X-Agent-Session": "sess_demo"}
+
+# RunPod GraphQL
+GQL_URL = "${origin}/runpod/graphql"
+# headers: Authorization (your key) + X-Agent-Session
+
+# Budget: edit examples/policy-default.json (per_session_minor), restart`;
   return data;
 }
 

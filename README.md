@@ -47,7 +47,7 @@ GQL_URL = "http://127.0.0.1:8790/runpod/graphql"
 
 ### 3. Set a budget
 
-Default is `$20 / session` in `examples/policy-benten.json` (`defaults.per_session_minor`). Edit and restart.
+Default is `$20 / session` in `examples/policy-default.json` (`defaults.per_session_minor`). Edit and restart. (Benten-shaped budgets: `examples/policy-benten.json`.)
 
 ---
 

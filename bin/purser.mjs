@@ -23,7 +23,7 @@ const openBrowser = !process.argv.includes("--no-open");
 const svc = await createHostedService({
   port,
   host,
-  policyPath: path.join(root, "examples/policy-benten.json")
+  policyPath: path.join(root, "examples/policy-default.json")
 });
 
 const base = `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${svc.port}`;
@@ -34,7 +34,7 @@ console.log("  Purser is running");
 console.log(`  Dashboard  ${base}/`);
 console.log(`  OpenAI     ${base}/openai/v1`);
 console.log(`  RunPod     ${base}/runpod/graphql`);
-console.log(`  Budget     $20 / session (edit examples/policy-benten.json)`);
+console.log(`  Budget     $20 / session (edit examples/policy-default.json)`);
 console.log(`  Operator   ${svc.operatorToken}`);
 console.log("");
 console.log("  Next — point your agent at the proxy and add a session header:");

@@ -498,6 +498,7 @@ export function createRunpodProxy({
         const burn = typeof myself.currentSpendPerHr === "number" ? myself.currentSpendPerHr : 0;
         await authz(`/v1/balances/runpod:${id.sessionId}`, {
           method: "POST",
+          headers: { "X-Operator-Token": operatorToken },
           body: {
             session_id: id.sessionId, rail: "gpu", balance_minor: balMinor,
             burn_rate_minor_per_sec: usdToMinor(burn) / 3600,

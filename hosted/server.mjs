@@ -57,7 +57,7 @@ async function proxyTo(targetBase, req, res, stripPrefix = "") {
 export async function createHostedService(options = {}) {
   const port = Number(options.port || envVar("PORT") || 8790);
   const host = options.host || "127.0.0.1";
-  const policyPath = options.policyPath || path.join(root, "examples/policy-benten.json");
+  const policyPath = options.policyPath || path.join(root, "examples/policy-default.json");
   const policy = options.policy || JSON.parse(fs.readFileSync(policyPath, "utf8"));
   policy.recipients = policy.recipients || { mode: "allowlist", allow: [] };
   policy.recipients.allow = [...new Set([...(policy.recipients.allow || []), "api.runpod.io"])];
@@ -118,7 +118,7 @@ export async function createHostedService(options = {}) {
         return send(res, 200, {
           status: "ok",
           service: "purser-hosted",
-          version: "0.4",
+          version: "0.5.0",
           endpoints: {
             dashboard: "/",
             authorize: "/v1/authorize",
@@ -132,7 +132,7 @@ export async function createHostedService(options = {}) {
       if (req.method === "GET" && url.pathname === "/api/bootstrap") {
         return send(res, 200, {
           service: "purser-hosted",
-          version: "0.4",
+          version: "0.5.0",
           demo_mode: !databaseUrl,
           runpod: runpod.config
         }, { "Cache-Control": "no-store" });
@@ -161,7 +161,7 @@ export async function createHostedService(options = {}) {
               }
             }
           };
-          holds = [{ hold_id: "hold_sample", session_id: "sess_sample", agent_id: "benten", rail: "gpu", granted_minor: 2_090_000, status: "held", sample: true }];
+          holds = [{ hold_id: "hold_sample", session_id: "sess_sample", agent_id: "coding_agent", rail: "gpu", granted_minor: 2_090_000, status: "held", sample: true }];
           receipts = [{ receipt_id: "rcpt_sample_000001", decision: "held", rail: "gpu", amount_minor: 2_090_000, sample: true }];
         }
 

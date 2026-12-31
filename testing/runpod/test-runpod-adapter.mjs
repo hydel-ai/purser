@@ -51,6 +51,7 @@ async function setup({ policyOverrides = {}, proxyOpts = {}, mockOpts = {}, sess
     authorizerUrl,
     upstreamUrl,
     storePath,
+    operatorToken: auth.operatorToken,
     autoMeter: false,
     meterIntervalMs: 50,
     warnRunwayMinutes: 10,
@@ -328,7 +329,8 @@ await test("restart recovery: running pod still tracked and metered", async () =
   const upstreamUrl = `http://127.0.0.1:${mockAddr.port}/graphql`;
 
   const proxy1 = createRunpodProxy({
-    authorizerUrl, upstreamUrl, storePath, autoMeter: false, maxDurationSeconds: 7200
+    authorizerUrl, upstreamUrl, storePath, operatorToken: auth.operatorToken,
+    autoMeter: false, maxDurationSeconds: 7200
   });
   const { address: a1 } = await proxy1.start(0, "127.0.0.1");
   const url1 = `http://127.0.0.1:${a1.port}`;
@@ -341,7 +343,8 @@ await test("restart recovery: running pod still tracked and metered", async () =
   await proxy1.close(); // "crash" — leave store + mock pod running
 
   const proxy2 = createRunpodProxy({
-    authorizerUrl, upstreamUrl, storePath, autoMeter: false, maxDurationSeconds: 7200
+    authorizerUrl, upstreamUrl, storePath, operatorToken: auth.operatorToken,
+    autoMeter: false, maxDurationSeconds: 7200
   });
   await proxy2.start(0, "127.0.0.1");
   const n = await proxy2.recover("test-runpod-key");

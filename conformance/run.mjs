@@ -338,7 +338,7 @@ try {
   await test("09. kill switch isolates killed session without breaking other sessions", async () => {
     const sidKilled = "sess_kill_" + uid();
     const sidOther = "sess_alive_" + uid();
-    const k = await post(`/v1/sessions/${sidKilled}/kill`, { reason: "looping" });
+    const k = await post(`/v1/sessions/${sidKilled}/kill`, { reason: "looping" }, { Authorization: `Bearer ${operatorBearer}` });
     assert.equal(k.status, 200);
     assert.equal(k.json.status, "killed");
 
@@ -466,7 +466,7 @@ try {
       assert.equal(json.choices[0].message.content, "mock ok");
 
       // Kill the session and verify proxy refuses before upstream
-      await post(`/v1/sessions/${sid}/kill`, { reason: "test_proxy_kill" });
+      await post(`/v1/sessions/${sid}/kill`, { reason: "test_proxy_kill" }, { Authorization: `Bearer ${operatorBearer}` });
       const res2 = await fetch(`${proxyUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Agent-Session": sid },
@@ -673,7 +673,7 @@ try {
     // Prepaid balance runway warning (RunPod-style balance)
     const bal = await post(`/v1/balances/runpod_${sid}`, {
       session_id: sid, rail: "gpu", balance_minor: 500000, burn_rate_minor_per_sec: 2000, low_threshold_minor: 1000000, low_runway_seconds: 300
-    });
+    }, { Authorization: `Bearer ${operatorBearer}` });
     assert.equal(bal.status, 200);
     assert.equal(bal.json.budget_low, true);
     assert.equal(bal.json.runway_seconds, 250);
