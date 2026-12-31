@@ -86,7 +86,7 @@ console.log("• demo mode rejects /api/v1, /api/openai, /api/runpod (and API ke
 
 console.log("• rate limit blocks demo abuse");
 {
-  const got = await getOrCreateDemo(null, "127.0.0.1-rate");
+  const got = await getOrCreateDemo(null, "127.0.0.1-rate", { mutate: true });
   const id = got.demo.id;
   let hit429 = false;
   for (let i = 0; i < 55; i++) {
