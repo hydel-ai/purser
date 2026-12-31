@@ -27,11 +27,17 @@ console.log("• simulation drives real authorizer (authorize → commit → ref
   const got = await getOrCreateDemo(null, "127.0.0.1-test-sim");
   assert.ok(got.demo);
   const id = got.demo.id;
-  for (let i = 0; i < 10; i++) {
-    await demoAction(id, "127.0.0.1-test-sim", "tick");
+  const phases = [];
+  for (let i = 0; i < 12; i++) {
+    const r = await demoAction(id, "127.0.0.1-test-sim", "tick");
+    const phase = serializeDemo(r.demo).phase;
+    if (!phases.length || phases[phases.length - 1] !== phase) phases.push(phase);
   }
   const snap = serializeDemo((await getOrCreateDemo(id, "127.0.0.1-test-sim")).demo);
   assert.ok(snap.events.some((e) => e.kind === "held" || e.kind === "committed"));
+  assert.ok(snap.events.some((e) => e.kind === "soft_stop"));
+  assert.ok(snap.events.some((e) => e.kind === "hard_stop" || e.kind === "refused"));
+  assert.ok(phases.includes("warn") && phases.includes("soft_stop") && phases.includes("hard_stop"), phases);
   assert.ok(snap.agents.length === 3);
   await demoAction(id, "127.0.0.1-test-sim", "rogue");
   const after = serializeDemo((await getOrCreateDemo(id, "127.0.0.1-test-sim")).demo);
