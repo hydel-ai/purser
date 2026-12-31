@@ -219,10 +219,11 @@ export function createAuthorizer({
     );
     if (!sess) return 0;
     const elapsedSec = Math.max(1, (nowMs - Number(sess.created_at_ms)) / 1000);
-    // Floor the window so a tiny early checkpoint cannot invent a huge burn rate
-    // (e.g. $0.02 / 1s → false budget_low with most of the session budget left).
     const lowRunway = Number(policy.defaults?.low_runway_seconds) || 60;
-    const windowSec = Math.max(elapsedSec, Math.min(lowRunway, 60));
+    // No runway-based budget_low until we've observed at least low_runway_seconds —
+    // early committed/elapsed ratios are UNKNOWN, not a real burn rate.
+    if (elapsedSec < lowRunway) return 0;
+    const windowSec = Math.max(elapsedSec, 60);
     const s = await sumScope(tx, "root_session_id = ?", [rootSessionId]);
     return s.committed > 0 ? s.committed / windowSec : 0;
   }

@@ -966,6 +966,393 @@ await test("hosted service uses ephemeral port (port 0 not coerced to 8790)", as
   }
 });
 
+await test("upstream timeout fails closed (503) and keeps holds", async () => {
+  const auth = createAuthorizer({
+    policy: policyFixture({ defaults: { per_session_minor: 20_000_000 } }),
+    dbPath: ":memory:"
+  });
+  const { server: authServer, address: authAddr } = await auth.startServer(0, "127.0.0.1");
+  const mock = createMockRunpod();
+  const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+  let hangMyself = false;
+  const fetchImpl = async (url, opts) => {
+    if (hangMyself && String(url).includes("/graphql") && opts?.body) {
+      const body = JSON.parse(opts.body);
+      if (/\bmyself\b/.test(body.query || "") && !/podFindAndDeployOnDemand/.test(body.query || "")) {
+        await new Promise(() => {}); // never resolves — aborted by timeout
+      }
+    }
+    return globalThis.fetch(url, opts);
+  };
+  const storePath = path.join(os.tmpdir(), `purser-timeout-${Date.now()}.sqlite`);
+  const proxy = createRunpodProxy({
+    authorizerUrl: `http://127.0.0.1:${authAddr.port}`,
+    upstreamUrl: `http://127.0.0.1:${mockAddr.port}/graphql`,
+    storePath,
+    operatorToken: auth.operatorToken,
+    autoMeter: false,
+    upstreamTimeoutMs: 50,
+    fetchImpl
+  });
+  const { address } = await proxy.start(0, "127.0.0.1");
+  const proxyUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const launch = await gql(proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, { idem: "timeout_1" });
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    hangMyself = true;
+    const blocked = await gql(
+      proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "timeout_2", session: "sess_timeout_2" }
+    );
+    assert.equal(blocked.status, 503);
+    assert.equal(blocked.headers.get("x-agent-refusal-code"), "reconcile_unavailable");
+    assert.equal(proxy.store.getPod(podId).hard_stopped, false);
+  } finally {
+    hangMyself = false;
+    await proxy.close();
+    await mock.close();
+    await new Promise((r) => authServer.close(r));
+    auth.close();
+    try { fs.unlinkSync(storePath); } catch {}
+  }
+});
+
+await test("stale myself snapshot cannot finalize a newer replacement pod", async () => {
+  const auth = createAuthorizer({
+    policy: policyFixture({ defaults: { per_session_minor: 50_000_000 } }),
+    dbPath: ":memory:"
+  });
+  const { server: authServer, address: authAddr } = await auth.startServer(0, "127.0.0.1");
+  const mock = createMockRunpod();
+  const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+  const waiters = [];
+  const releaseAll = () => {
+    while (waiters.length) waiters.shift()();
+  };
+  let delayMyself = false;
+  let stalePodsPayload = null;
+  const fetchImpl = async (url, opts) => {
+    const body = opts?.body ? JSON.parse(opts.body) : null;
+    const q = body?.query || "";
+    // Adopt-key probe (myself { id }) must not hang — only gate list queries.
+    if (delayMyself && String(url).includes("graphql") && /\bmyself\b/.test(q) && /pods/.test(q)) {
+      await new Promise((r) => waiters.push(r));
+      if (stalePodsPayload) {
+        return new Response(JSON.stringify({
+          data: {
+            myself: {
+              id: "u", clientBalance: 50, currentSpendPerHr: 0, pods: stalePodsPayload
+            }
+          }
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+    }
+    return globalThis.fetch(url, opts);
+  };
+  const storePath = path.join(os.tmpdir(), `purser-stale-${Date.now()}.sqlite`);
+  const proxy = createRunpodProxy({
+    authorizerUrl: `http://127.0.0.1:${authAddr.port}`,
+    upstreamUrl: `http://127.0.0.1:${mockAddr.port}/graphql`,
+    storePath,
+    operatorToken: auth.operatorToken,
+    autoMeter: false,
+    maxConcurrentPods: 1,
+    fetchImpl
+  });
+  const { address } = await proxy.start(0, "127.0.0.1");
+  const proxyUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const a = await gql(proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, { idem: "stale_a" });
+    const podA = a.json.data.podFindAndDeployOnDemand.id;
+
+    // Delayed myself that will omit the replacement pod once it arrives.
+    delayMyself = true;
+    stalePodsPayload = []; // pretends nothing is running
+    const myselfP = gql(proxyUrl, {
+      query: `{ myself { clientBalance currentSpendPerHr pods { id desiredStatus } } }`
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Replace A with B on the SAME session while myself is in flight — without epoch/activeAtStart,
+    // the delayed empty pods list would finalize B via observeStatus.
+    await proxy.hardStopPod(proxy.store.getPod(podA), "test-runpod-key", "t", "replace");
+    mock.removePod(podA);
+    const launchP = gql(proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "stale_b", session: "sess_benten_1"
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    delayMyself = false;
+    releaseAll();
+    const b = await launchP;
+    assert.equal(b.headers.get("x-agent-decision"), "allowed", JSON.stringify(b.json));
+    const podB = b.json.data.podFindAndDeployOnDemand.id;
+    await myselfP;
+    assert.equal(proxy.store.getPod(podB).hard_stopped, false, "stale empty myself must not finalize B");
+
+    // Stale reconcile gen must not finalize either.
+    delayMyself = true;
+    stalePodsPayload = [];
+    const staleGen = 0; // older than current epoch after B launched
+    const staleRecP = proxy.reconcile("test-runpod-key", "t", { gen: staleGen });
+    await new Promise((r) => setTimeout(r, 20));
+    delayMyself = false;
+    releaseAll();
+    const staleRec = await staleRecP;
+    assert.equal(staleRec.ok, false);
+    assert.equal(staleRec.error, "stale_snapshot");
+    assert.equal(proxy.store.getPod(podB).hard_stopped, false);
+
+    // Meter/launch share a lock: launch waits while meter holds a delayed myself.
+    delayMyself = true;
+    stalePodsPayload = null;
+    const meterP = proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    const launchP2 = gql(proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "stale_lock", session: "sess_lock"
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    delayMyself = false;
+    releaseAll();
+    await meterP;
+    // maxConcurrentPods=1 and B still running → launch refused (proves it waited for meter, then reconciled)
+    const lockedLaunch = await launchP2;
+    assert.equal(lockedLaunch.headers.get("x-agent-decision"), "refused");
+    assert.equal(proxy.store.getPod(podB).hard_stopped, false);
+  } finally {
+    delayMyself = false;
+    releaseAll();
+    await proxy.close();
+    await mock.close();
+    await new Promise((r) => authServer.close(r));
+    auth.close();
+    try { fs.unlinkSync(storePath); } catch {}
+  }
+});
+
+await test("pending stops persist across restart and resume when key returns", async () => {
+  let now = Date.now();
+  const auth = createAuthorizer({
+    policy: policyFixture({ defaults: { per_session_minor: 50_000_000 } }),
+    dbPath: ":memory:"
+  });
+  const { server: authServer, address: authAddr } = await auth.startServer(0, "127.0.0.1");
+  const mock = createMockRunpod({ defaultCostPerHr: 5.0 });
+  const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+  let rejectTerminate = true;
+  const fetchImpl = async (url, opts) => {
+    if (String(url).includes("/graphql") && opts?.body && rejectTerminate) {
+      const body = JSON.parse(opts.body);
+      if (/podTerminate|podStop/.test(body.query || "")) {
+        return new Response(JSON.stringify({ errors: [{ message: "unauthorized" }] }), {
+          status: 401, headers: { "Content-Type": "application/json" }
+        });
+      }
+    }
+    return globalThis.fetch(url, opts);
+  };
+  const storePath = path.join(os.tmpdir(), `purser-pend-${Date.now()}.sqlite`);
+  const mk = (extra = {}) => createRunpodProxy({
+    authorizerUrl: `http://127.0.0.1:${authAddr.port}`,
+    upstreamUrl: `http://127.0.0.1:${mockAddr.port}/graphql`,
+    storePath,
+    operatorToken: auth.operatorToken,
+    autoMeter: false,
+    maxHourlyRateUsd: 3.0,
+    maxCostPerHrUsd: 2.09,
+    fetchImpl,
+    nowFn: () => now,
+    ...extra
+  });
+  const proxy1 = mk();
+  const { address: a1 } = await proxy1.start(0, "127.0.0.1");
+  const url1 = `http://127.0.0.1:${a1.port}`;
+  const out = await gql(url1, { query: LAUNCH_QUERY, variables: launchVars() }, { idem: "pend_1" });
+  const podId = out.headers.get("x-purser-pod-id");
+  assert.ok(proxy1.pendingStops.has(podId));
+  await proxy1.close(); // "restart" — in-memory map gone; sqlite keeps pending_stops
+
+  rejectTerminate = false;
+  now += 60_000;
+  const proxy2 = mk();
+  await proxy2.start(0, "127.0.0.1");
+  assert.ok(proxy2.pendingStops.has(podId), "pending stop reloaded from sqlite");
+  await proxy2.recover("test-runpod-key");
+  assert.equal(proxy2.store.getPod(podId).hard_stopped, true);
+  await proxy2.close();
+  await mock.close();
+  await new Promise((r) => authServer.close(r));
+  auth.close();
+  try { fs.unlinkSync(storePath); } catch {}
+});
+
+await test("read failures are UNKNOWN: no finalize on 401 pod query or myself without pods", async () => {
+  const ctx = await setup({ sessionBudgetMinor: 20_000_000 });
+  try {
+    const launch = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, { idem: "unk_1" });
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+
+    // myself without pods field must not release holds
+    await gql(ctx.proxyUrl, { query: `{ myself { clientBalance } }` });
+    assert.equal(ctx.proxy.store.getPod(podId).hard_stopped, false);
+  } finally {
+    await ctx.cleanup();
+  }
+
+  const auth = createAuthorizer({
+    policy: policyFixture({ defaults: { per_session_minor: 20_000_000 } }),
+    dbPath: ":memory:"
+  });
+  const { server: authServer, address: authAddr } = await auth.startServer(0, "127.0.0.1");
+  const mock = createMockRunpod();
+  const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+  let breakPodQuery = true;
+  const fetchImpl = async (url, opts) => {
+    if (breakPodQuery && String(url).includes("/graphql") && opts?.body) {
+      const q = JSON.parse(opts.body).query || "";
+      if (/\bpod\s*\(/.test(q) && !/podFindAndDeploy|podTerminate/.test(q)) {
+        return new Response(JSON.stringify({ errors: [{ message: "unauthorized" }] }), {
+          status: 401, headers: { "Content-Type": "application/json" }
+        });
+      }
+    }
+    return globalThis.fetch(url, opts);
+  };
+  const storePath = path.join(os.tmpdir(), `purser-unk-${Date.now()}.sqlite`);
+  const proxy = createRunpodProxy({
+    authorizerUrl: `http://127.0.0.1:${authAddr.port}`,
+    upstreamUrl: `http://127.0.0.1:${mockAddr.port}/graphql`,
+    storePath,
+    operatorToken: auth.operatorToken,
+    autoMeter: false,
+    fetchImpl
+  });
+  const { address } = await proxy.start(0, "127.0.0.1");
+  const proxyUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const launch = await gql(proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, { idem: "unk_2" });
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    await proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    assert.equal(proxy.store.getPod(podId).hard_stopped, false);
+
+    // null pods list → launch refused (fail closed); hold kept
+    breakPodQuery = false;
+    const fetchNullPods = async (url, opts) => {
+      if (String(url).includes("/graphql") && opts?.body) {
+        const q = JSON.parse(opts.body).query || "";
+        if (/\bmyself\b/.test(q) && /pods/.test(q)) {
+          return new Response(JSON.stringify({
+            data: { myself: { id: "u", clientBalance: 10, currentSpendPerHr: 0, pods: null } }
+          }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+      }
+      return globalThis.fetch(url, opts);
+    };
+    await proxy.close();
+    const proxy2 = createRunpodProxy({
+      authorizerUrl: `http://127.0.0.1:${authAddr.port}`,
+      upstreamUrl: `http://127.0.0.1:${mockAddr.port}/graphql`,
+      storePath,
+      operatorToken: auth.operatorToken,
+      autoMeter: false,
+      heldApiKey: "test-runpod-key",
+      fetchImpl: fetchNullPods
+    });
+    const { address: a2 } = await proxy2.start(0, "127.0.0.1");
+    const blocked = await gql(`http://127.0.0.1:${a2.port}`, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "unk_3", session: "sess_null_pods"
+    });
+    assert.equal(blocked.status, 503);
+    assert.equal(proxy2.store.getPod(podId).hard_stopped, false);
+    await proxy2.close();
+  } finally {
+    await mock.close();
+    await new Promise((r) => authServer.close(r));
+    auth.close();
+    try { fs.unlinkSync(storePath); } catch {}
+  }
+});
+
+await test("network failure on terminate emits hard_stop_failed; overlapping stops dedupe", async () => {
+  const auth = createAuthorizer({
+    policy: policyFixture({ defaults: { per_session_minor: 20_000_000 } }),
+    dbPath: ":memory:"
+  });
+  const { server: authServer, address: authAddr } = await auth.startServer(0, "127.0.0.1");
+  const mock = createMockRunpod();
+  const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+  let terminateCalls = 0;
+  const terminateWaiters = [];
+  const fetchImpl = async (url, opts) => {
+    if (String(url).includes("/graphql") && opts?.body && /podTerminate|podStop/.test(JSON.parse(opts.body).query || "")) {
+      terminateCalls += 1;
+      await new Promise((r) => terminateWaiters.push(r));
+      throw new TypeError("network down");
+    }
+    return globalThis.fetch(url, opts);
+  };
+  const storePath = path.join(os.tmpdir(), `purser-netfail-${Date.now()}.sqlite`);
+  const proxy = createRunpodProxy({
+    authorizerUrl: `http://127.0.0.1:${authAddr.port}`,
+    upstreamUrl: `http://127.0.0.1:${mockAddr.port}/graphql`,
+    storePath,
+    operatorToken: auth.operatorToken,
+    autoMeter: false,
+    fetchImpl
+  });
+  const { address } = await proxy.start(0, "127.0.0.1");
+  const proxyUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const out = await gql(proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, { idem: "netfail_1" });
+    const id = out.json.data.podFindAndDeployOnDemand.id;
+    const p = proxy.store.getPod(id);
+    const a = proxy.hardStopPod(p, "test-runpod-key", "t", "test_net");
+    const b = proxy.hardStopPod(p, "test-runpod-key", "t", "test_net");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(terminateCalls, 1, "overlapping stops must share one in-flight terminate");
+    while (terminateWaiters.length) terminateWaiters.shift()();
+    const ra = await a;
+    const rb = await b;
+    assert.equal(ra.ok, false);
+    assert.equal(rb.reason, "stop_in_flight");
+    assert.equal(proxy.store.getPod(id).hard_stopped, false);
+    assert.ok(proxy.store.listSignals({ sessionId: "sess_benten_1" }).some((s) =>
+      s.kind === "hard_stop_failed" && s.payload?.network_error
+    ));
+  } finally {
+    while (terminateWaiters.length) terminateWaiters.shift()();
+    await proxy.close();
+    await mock.close();
+    await new Promise((r) => authServer.close(r));
+    auth.close();
+    try { fs.unlinkSync(storePath); } catch {}
+  }
+});
+
+await test("wrong bearer on status does not replace a working pass-through key", async () => {
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    mockOpts: { validApiKey: "test-runpod-key" }
+  });
+  try {
+    const launch = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, { idem: "keyswap_1" });
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    assert.equal(ctx.proxy.hasPodApiKey(podId), true);
+
+    await fetch(`${ctx.proxyUrl}/v1/runpod/status?session_id=sess_benten_1`, {
+      headers: { Authorization: "Bearer wrong-key" }
+    });
+    assert.equal(ctx.proxy.hasPodApiKey(podId), true, "good key must remain after rejected adopt");
+
+    // Meter with remembered key still works
+    ctx.mock.setUptime(podId, 100);
+    await ctx.proxy.meterOnce({});
+    assert.equal(ctx.proxy.store.getPod(podId).hard_stopped, false);
+    assert.ok(ctx.proxy.store.getPod(podId).last_uptime_seconds >= 100);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 await test("hosted e2e: launch → meter → warn → terminate; external kill releases hold", async () => {
   const { createHostedService } = await import("../../hosted/server.mjs");
   const mock = createMockRunpod({ validApiKey: "test-runpod-key", defaultCostPerHr: 2.09 });

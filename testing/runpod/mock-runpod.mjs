@@ -138,6 +138,7 @@ export function createMockRunpod({
     if (ops.includes("myself")) {
       queries += 1;
       data.myself = {
+        id: "user_mock",
         clientBalance,
         currentSpendPerHr: spendPerHr(),
         pods: [...pods.values()].map((p) => ({

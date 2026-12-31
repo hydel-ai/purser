@@ -45,6 +45,14 @@ const SCHEMA = `
     created_at_ms INTEGER NOT NULL,
     acked INTEGER NOT NULL DEFAULT 0
   );
+
+  CREATE TABLE IF NOT EXISTS pending_stops (
+    pod_id TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+  );
 `;
 
 function hydrate(row) {
@@ -174,6 +182,26 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     }));
   }
 
+  function upsertPendingStop({ podId, reason, attempts, nextAtMs }) {
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO pending_stops (pod_id, reason, attempts, next_at_ms, updated_at_ms)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(pod_id) DO UPDATE SET
+        reason = excluded.reason, attempts = excluded.attempts,
+        next_at_ms = excluded.next_at_ms, updated_at_ms = excluded.updated_at_ms
+    `).run(podId, reason, attempts, nextAtMs, now);
+  }
+
+  function listPendingStops() {
+    return db.prepare("SELECT pod_id, reason, attempts, next_at_ms FROM pending_stops").all()
+      .map((r) => ({ podId: r.pod_id, reason: r.reason, attempts: r.attempts, nextAtMs: r.next_at_ms }));
+  }
+
+  function deletePendingStop(podId) {
+    db.prepare("DELETE FROM pending_stops WHERE pod_id = ?").run(podId);
+  }
+
   return {
     db,
     upsertPod,
@@ -184,6 +212,9 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     markHardStopped,
     recordSignal,
     listSignals,
+    upsertPendingStop,
+    listPendingStops,
+    deletePendingStop,
     close: () => db.close()
   };
 }
