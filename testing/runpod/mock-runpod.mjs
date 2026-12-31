@@ -87,6 +87,7 @@ export function createMockRunpod({
       const cost = body.variables?.input?.__mockCostPerHr
         ?? (gpuTypeId.includes("H100") ? 2.99 : defaultCostPerHr);
       const id = "pod_" + crypto.randomBytes(6).toString("hex");
+      const env = body.variables?.input?.env || input.env || [];
       const pod = {
         id,
         name: input.name || body.variables?.input?.name || "benten-job",
@@ -94,6 +95,7 @@ export function createMockRunpod({
         costPerHr: cost,
         imageName: input.imageName || body.variables?.input?.imageName || "runpod/pytorch",
         machine: { gpuDisplayName: gpuTypeId },
+        env: Array.isArray(env) ? env : [],
         startedAtMs: nowFn(),
         baseUptime: 0,
         uptimeSeconds: 0,
@@ -147,6 +149,7 @@ export function createMockRunpod({
           desiredStatus: p.desiredStatus,
           costPerHr: p.costPerHr,
           machine: p.machine,
+          env: p.env || [],
           runtime: {
             uptimeInSeconds: uptimeOf(p),
             ports: p.ports

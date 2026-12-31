@@ -78,6 +78,40 @@ export function spendFromUptime({ uptimeSeconds, costPerHr }) {
   return usdToMinor((uptimeSeconds / 3600) * costPerHr);
 }
 
+export const LAUNCH_TAG_ENV = "PURSER_LAUNCH_TAG";
+
+export function makeLaunchTag() {
+  return crypto.randomBytes(8).toString("hex");
+}
+
+/** Tag a launch mutation so a lost HTTP response can still be recovered via myself { pods }. */
+export function withLaunchTag(body, tag) {
+  const out = JSON.parse(JSON.stringify(body || {}));
+  if (!out.variables || typeof out.variables !== "object") out.variables = {};
+  if (!out.variables.input || typeof out.variables.input !== "object") out.variables.input = {};
+  const input = out.variables.input;
+  const base = typeof input.name === "string" && input.name ? input.name : "pod";
+  input.name = `${base}__purser_${tag}`;
+  const env = Array.isArray(input.env) ? input.env.filter((e) => e?.key !== LAUNCH_TAG_ENV) : [];
+  env.push({ key: LAUNCH_TAG_ENV, value: tag });
+  input.env = env;
+  return out;
+}
+
+export function podMatchesLaunchTag(remote, tag) {
+  if (!tag || !remote) return false;
+  if (typeof remote.name === "string" && remote.name.includes(`__purser_${tag}`)) return true;
+  const env = remote.env;
+  return Array.isArray(env) && env.some((e) => e?.key === LAUNCH_TAG_ENV && e?.value === tag);
+}
+
+/** Successful RunPod read with an explicit pods array and no GraphQL errors. */
+export function podsListKnown(up) {
+  if (!up || up.networkError || up.status >= 400) return false;
+  if (up.body?.errors?.length) return false;
+  return Array.isArray(up.body?.data?.myself?.pods);
+}
+
 function json(res, status, body, headers = {}) {
   res.writeHead(status, { "Content-Type": "application/json", ...headers });
   res.end(JSON.stringify(body));
@@ -147,19 +181,19 @@ export function createRunpodProxy({
   const softMinutes = softStopRunwayMinutes ?? Math.max(1, Math.floor(warnRunwayMinutes / 2));
   const hourlyCeiling = finiteNum(maxHourlyRateUsd) > 0 ? maxHourlyRateUsd : null;
   let meterTimer = null;
-  /** Pass-through RunPod keys in memory only (never disk/DB/logs). Cleared on process restart. */
-  const podApiKeys = new Map();
-  /** In-memory view of durable pending_stops (podId → { reason, attempts, nextAtMs }). */
-  const pendingStops = new Map();
+  const podApiKeys = new Map(); // pass-through keys (memory only)
+  const pendingStops = new Map(); // mirrors durable pending_stops
   for (const row of store.listPendingStops()) {
     pendingStops.set(row.podId, { reason: row.reason, attempts: row.attempts, nextAtMs: row.nextAtMs });
   }
-  /** Dedupe concurrent terminate attempts per pod. */
-  const inFlightStops = new Set();
-  /** Bumped on each successful track so stale myself snapshots cannot finalize newer pods. */
-  let epoch = 0;
-  /** Serialize launches + background reconcile (same lock). */
-  let runpodChain = Promise.resolve();
+  const inFlightStops = new Map(); // podId → Promise (joiners share one terminate)
+  const verifiedKeyHashes = new Map(); // sha256(key) after successful myself { id }
+  let epoch = 0; // bumps on track; stale myself snapshots bail out
+  let runpodChain = Promise.resolve(); // serialize launch + reconcile
+
+  function hashKey(key) {
+    return crypto.createHash("sha256").update(key).digest("hex");
+  }
 
   const resolveKey = (req) => {
     const auth = req.headers["authorization"] || "";
@@ -281,11 +315,16 @@ export function createRunpodProxy({
     }
   }
 
-  /** Verify key with RunPod before replacing any remembered pass-through keys. */
   async function adoptKey(key, userAgent = "purser-adopt/0.5") {
     if (!key) return false;
+    const h = hashKey(key);
+    if (verifiedKeyHashes.get(h)) {
+      for (const pod of store.listActivePods()) rememberPodKey(pod.pod_id, key);
+      return true;
+    }
     const up = await upstream(key, { query: "{ myself { id } }" }, userAgent);
     if (!upstreamOk(up) || !up.body?.data?.myself) return false;
+    verifiedKeyHashes.set(h, true);
     for (const pod of store.listActivePods()) rememberPodKey(pod.pod_id, key);
     return true;
   }
@@ -323,7 +362,9 @@ export function createRunpodProxy({
       store.deletePendingStop(pod.pod_id);
       return { ok: false, reason: "already_stopped" };
     }
-    if (inFlightStops.has(pod.pod_id)) return { ok: false, reason: "stop_in_flight" };
+    const existing = inFlightStops.get(pod.pod_id);
+    if (existing) return existing;
+
     const action = pod.hard_stop_action || hardStopAction;
     const stopKey = key || keyForPod(pod.pod_id);
     if (!stopKey) {
@@ -334,8 +375,8 @@ export function createRunpodProxy({
       });
       return { ok: false, reason: "missing_runpod_api_key" };
     }
-    inFlightStops.add(pod.pod_id);
-    try {
+
+    const run = (async () => {
       const up = action === "stop"
         ? await stopPod(stopKey, pod.pod_id, userAgent)
         : await terminatePod(stopKey, pod.pod_id, userAgent);
@@ -349,24 +390,30 @@ export function createRunpodProxy({
         });
         return { ok: false, reason: up.networkError ? "upstream_network_error" : "upstream_rejected", status: up.status };
       }
-      const spent = Math.max(pod.checkpointed_minor, spendFromUptime({
-        uptimeSeconds: pod.last_uptime_seconds, costPerHr: pod.cost_per_hr
+      const latest = store.getPod(pod.pod_id) || pod;
+      const spent = Math.max(latest.checkpointed_minor, spendFromUptime({
+        uptimeSeconds: latest.last_uptime_seconds, costPerHr: latest.cost_per_hr
       }));
-      await authz(`/v1/holds/${pod.hold_id}/commit`, {
+      await authz(`/v1/holds/${latest.hold_id}/commit`, {
         method: "POST",
         body: {
           actual_minor: spent,
-          settlement_ref: `runpod:${pod.pod_id}`,
+          settlement_ref: `runpod:${latest.pod_id}`,
           delivery: "unknown",
-          hold_token: pod.hold_token
+          hold_token: latest.hold_token
         }
       });
-      store.markHardStopped(pod.pod_id);
-      forgetPodKey(pod.pod_id);
-      await emitSignal(pod, "hard_stop", "hard_stop", 0, { reason, action });
+      store.markHardStopped(latest.pod_id);
+      forgetPodKey(latest.pod_id);
+      await emitSignal(latest, "hard_stop", "hard_stop", 0, { reason, action });
       return { ok: true };
+    })();
+
+    inFlightStops.set(pod.pod_id, run);
+    try {
+      return await run;
     } finally {
-      inFlightStops.delete(pod.pod_id);
+      if (inFlightStops.get(pod.pod_id) === run) inFlightStops.delete(pod.pod_id);
     }
   }
 
@@ -390,37 +437,41 @@ export function createRunpodProxy({
 
   async function fetchMyselfPods(key, userAgent) {
     return upstream(key, {
-      query: `{ myself { clientBalance currentSpendPerHr pods { id desiredStatus costPerHr runtime { uptimeInSeconds } } } }`
+      query: `{ myself { clientBalance currentSpendPerHr pods { id name desiredStatus costPerHr env { key value } runtime { uptimeInSeconds } } } }`
     }, userAgent);
   }
 
-  /**
-   * Sync tracked holds with RunPod's real pod list.
-   * UNKNOWN (error/timeout/missing pods field/stale epoch) → ok:false, never release holds.
-   * Only an explicit successful `pods: [...]` array may mark a tracked pod gone.
-   */
+  async function findTaggedLaunchPod(key, tag, userAgent) {
+    if (!key || !tag) return null;
+    const up = await fetchMyselfPods(key, userAgent);
+    if (!podsListKnown(up)) return null;
+    const tracked = new Set(store.listActivePods().map((p) => p.pod_id));
+    return up.body.data.myself.pods.find((p) =>
+      p && p.desiredStatus !== "EXITED" && !tracked.has(p.id) && podMatchesLaunchTag(p, tag)
+    ) || null;
+  }
+
+  /** UNKNOWN → ok:false (keep holds). Only a clean pods[] may finalize. */
   async function reconcile(key, userAgent = "purser-reconcile/0.5", { gen = epoch } = {}) {
     if (!key) return { ok: false, error: "missing_key", runningIds: new Set(), clientBalance: null };
     const activeAtStart = new Set(store.listActivePods().map((p) => p.pod_id));
     const up = await fetchMyselfPods(key, userAgent);
-    if (up.networkError || !upstreamOk(up)) {
-      return { ok: false, error: up.timedOut ? "upstream_timeout" : "upstream_unavailable", runningIds: new Set(), clientBalance: null, up };
-    }
-    const myself = up.body?.data?.myself;
-    // pods must be an explicit array — missing/null means UNKNOWN, not empty.
-    if (!myself || !Array.isArray(myself.pods)) {
-      return { ok: false, error: "pods_unknown", runningIds: new Set(), clientBalance: null, up };
+    if (!podsListKnown(up)) {
+      return {
+        ok: false,
+        error: up.timedOut ? "upstream_timeout" : (up.body?.errors?.length ? "graphql_errors" : "pods_unknown"),
+        runningIds: new Set(), clientBalance: null, up
+      };
     }
     if (gen !== epoch) {
-      // A launch completed while this snapshot was in flight — do not finalize from it.
       return { ok: false, error: "stale_snapshot", runningIds: new Set(), clientBalance: null, up };
     }
+    const myself = up.body.data.myself;
     const runningIds = new Set(
       myself.pods.filter((p) => p && p.desiredStatus !== "EXITED").map((p) => p.id)
     );
     for (const pod of store.listActivePods()) {
       if (runningIds.has(pod.pod_id)) continue;
-      // Pods tracked after the snapshot started are UNKNOWN relative to this list.
       if (!activeAtStart.has(pod.pod_id)) continue;
       await finalizeStop(pod, up.body);
     }
@@ -561,18 +612,49 @@ export function createRunpodProxy({
 
     const holdId = auth.json.hold_id;
     const holdToken = auth.json.hold_token;
-
-    const up = await upstream(key, gqlBody, req.headers["user-agent"]);
+    const launchTag = makeLaunchTag();
+    const taggedBody = withLaunchTag(gqlBody, launchTag);
     const field = detectGraphqlOperations(gqlBody.query).find((o) => LAUNCH.has(o));
-    const podData = up.body?.data?.[field];
 
-    if (!podData || up.body?.errors?.length) {
-      await authz(`/v1/holds/${holdId}/release`, { method: "POST", body: { reason: "runpod_launch_failed", hold_token: holdToken } });
-      return {
-        status: up.status >= 400 ? up.status : 200,
-        body: up.body,
-        headers: { "X-Agent-Decision": "released", "X-Agent-Hold-Id": holdId, "X-Purser-Launch": "failed_hold_released" }
-      };
+    const up = await upstream(key, taggedBody, req.headers["user-agent"]);
+    let podData = up.body?.data?.[field];
+    let adopted = false;
+
+    if (!podData || up.networkError || up.body?.errors?.length) {
+      const found = await findTaggedLaunchPod(key, launchTag, req.headers["user-agent"]);
+      if (found) {
+        podData = found;
+        adopted = true;
+      } else if (up.networkError || up.timedOut) {
+        return {
+          status: 503,
+          body: {
+            errors: [{
+              message: "Launch response lost; hold kept until tagged pod appears or hold expires",
+              extensions: { code: "launch_response_lost", hold_id: holdId, launch_tag: launchTag }
+            }]
+          },
+          headers: {
+            "X-Agent-Decision": "pending",
+            "X-Agent-Hold-Id": holdId,
+            "X-Agent-Refusal-Code": "launch_response_lost",
+            "X-Purser-Launch": "response_lost_hold_kept"
+          }
+        };
+      } else {
+        await authz(`/v1/holds/${holdId}/release`, {
+          method: "POST", body: { reason: "runpod_launch_failed", hold_token: holdToken }
+        });
+        return {
+          status: up.status >= 400 ? up.status : 200,
+          body: up.body,
+          headers: {
+            "X-Agent-Decision": "released",
+            "X-Agent-Hold-Id": holdId,
+            "X-Purser-Launch": "failed_hold_released"
+          }
+        };
+      }
     }
 
     const actualHourly = Number(podData.costPerHr) > 0 ? Number(podData.costPerHr) : estimatedHourly;
@@ -604,10 +686,16 @@ export function createRunpodProxy({
         hard_stop_action: hardStopAction,
         budget_state: budgetState,
         balance_floor_minor: balanceFloor,
-        metadata: { balance_cap_usd: balCap, cloud_type: input.cloudType, image_name: podData.imageName || input.imageName }
+        metadata: {
+          balance_cap_usd: balCap,
+          cloud_type: input.cloudType,
+          image_name: podData.imageName || input.imageName,
+          launch_tag: launchTag,
+          adopted_from_lost_response: adopted
+        }
       });
       rememberPodKey(podData.id, key);
-      epoch += 1; // invalidate in-flight myself snapshots
+      epoch += 1;
     };
 
     if (hourlyCeiling != null && actualHourly * gpuCount > hourlyCeiling) {
@@ -653,11 +741,23 @@ export function createRunpodProxy({
 
     trackPod(Math.max(granted, trueUp));
 
+    const responseBody = adopted
+      ? { data: { [field]: {
+          id: podData.id,
+          name: podData.name,
+          desiredStatus: podData.desiredStatus || "RUNNING",
+          costPerHr: actualHourly,
+          imageName: podData.imageName || input.imageName,
+          machine: podData.machine || { gpuDisplayName: gpuTypeId }
+        } } }
+      : up.body;
+
     const headers = {
       "X-Agent-Decision": "allowed",
       "X-Agent-Hold-Id": holdId,
       "X-Purser-Pod-Id": podData.id,
       "X-Purser-Cost-Per-Hr": String(actualHourly),
+      ...(adopted ? { "X-Purser-Launch": "adopted_after_lost_response" } : {}),
       ...(auth.json.receipt_id ? { "X-Agent-Receipt": auth.json.receipt_id } : {})
     };
     for (const [hk, out] of [
@@ -669,7 +769,7 @@ export function createRunpodProxy({
       const v = auth.res.headers.get?.(hk);
       if (v) headers[out] = v;
     }
-    return { status: up.status, body: up.body, headers };
+    return { status: adopted ? 200 : up.status, body: responseBody, headers };
   }
 
   async function meterPod(pod, key, userAgent, { fresh = false, clientBalanceMinor = null } = {}) {
@@ -797,8 +897,8 @@ export function createRunpodProxy({
   }
 
   async function observeStatus(id, upBody, key, userAgent, { gen = epoch, activeAtStart = null } = {}) {
-    // Snapshot taken before upstream returned is stale if a launch completed since.
     if (gen !== epoch) return;
+    if (upBody?.errors?.length) return; // UNKNOWN — same as reconcile
     const myself = upBody?.data?.myself;
     if (myself) {
       const balMinor = typeof myself.clientBalance === "number" ? usdToMinor(myself.clientBalance) : null;
@@ -807,9 +907,7 @@ export function createRunpodProxy({
         ? new Set(myself.pods.filter((p) => p && p.desiredStatus !== "EXITED").map((p) => p.id))
         : null;
       for (const pod of store.listActivePods({ sessionId: id.sessionId || undefined })) {
-        // Only an explicit pods array may mark a pod gone; missing field = UNKNOWN.
         if (hasPodsList && remoteIds && !remoteIds.has(pod.pod_id)) {
-          // Pods tracked after this snapshot started are UNKNOWN relative to it.
           if (activeAtStart && !activeAtStart.has(pod.pod_id)) continue;
           await finalizeStop(pod, upBody);
           continue;
@@ -966,14 +1064,14 @@ export function createRunpodProxy({
         const key = keyForPod(podId, heldApiKey || resolveKey(req));
         if (action === "kill") {
           const result = await hardStopPod(pod, key, req.headers["user-agent"], "operator_kill");
-          if (!result.ok) {
-            return json(res, result.reason === "missing_runpod_api_key" ? 409 : 502, {
-              error: result.reason || "hard_stop_failed",
-              pod_id: podId,
-              still_running: !store.getPod(podId)?.hard_stopped
-            });
+          if (result.ok || store.getPod(podId)?.hard_stopped) {
+            return json(res, 200, { ok: true, pod_id: podId, action: "kill" });
           }
-          return json(res, 200, { ok: true, pod_id: podId, action: "kill" });
+          return json(res, result.reason === "missing_runpod_api_key" ? 409 : 502, {
+            error: result.reason || "hard_stop_failed",
+            pod_id: podId,
+            still_running: true
+          });
         }
         const body = JSON.parse((await readBody(req)) || "{}");
         const addSeconds = Number(body.additional_seconds) || 3600;
@@ -1012,7 +1110,6 @@ export function createRunpodProxy({
 
         const key = resolveKey(req);
         if (!key) return json(res, 401, { errors: [{ message: "RunPod API key required" }] });
-        // Only adopt after RunPod accepts the key (cheap myself { id } inside adoptKey).
         await adoptKey(key, req.headers["user-agent"]);
 
         if (stopOp) {
@@ -1050,7 +1147,6 @@ export function createRunpodProxy({
         const snapGen = epoch;
         const snapActive = new Set(store.listActivePods().map((p) => p.pod_id));
         const up = await upstream(key, gqlBody, req.headers["user-agent"]);
-        // Apply under the same lock as launches so delayed myself cannot race a replacement.
         await withRunpodLock(() =>
           observeStatus(id, up.body, key, req.headers["user-agent"], {
             gen: snapGen, activeAtStart: snapActive
