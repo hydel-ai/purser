@@ -184,10 +184,11 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     return { signal_id, pod_id: podId, session_id: sessionId, kind, budget_state: budgetState, runway_seconds: runwaySeconds, created_at_ms, payload };
   }
 
-  function listSignals({ sessionId, unackedOnly = false } = {}) {
+  function listSignals({ sessionId, unackedOnly = false, kind } = {}) {
     let sql = "SELECT * FROM checkpoint_signals WHERE 1=1";
     const params = [];
     if (sessionId) { sql += " AND session_id = ?"; params.push(sessionId); }
+    if (kind) { sql += " AND kind = ?"; params.push(kind); }
     if (unackedOnly) sql += " AND acked = 0";
     return db.prepare(sql + " ORDER BY created_at_ms DESC LIMIT 200").all(...params).map((r) => ({
       signal_id: r.signal_id,
@@ -200,6 +201,15 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
       acked: r.acked === 1,
       payload: JSON.parse(r.payload_json || "{}")
     }));
+  }
+
+  /** Mark matching unacked signals resolved (acked=1). */
+  function ackSignals({ kind, sessionId } = {}) {
+    let sql = "UPDATE checkpoint_signals SET acked = 1 WHERE acked = 0";
+    const params = [];
+    if (kind) { sql += " AND kind = ?"; params.push(kind); }
+    if (sessionId) { sql += " AND session_id = ?"; params.push(sessionId); }
+    return db.prepare(sql).run(...params).changes;
   }
 
   function upsertPendingStop({ podId, reason, attempts, nextAtMs }) {
@@ -297,6 +307,7 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     markHardStopped,
     recordSignal,
     listSignals,
+    ackSignals,
     upsertPendingStop,
     listPendingStops,
     deletePendingStop,

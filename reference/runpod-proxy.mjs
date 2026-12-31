@@ -269,8 +269,8 @@ export function createRunpodProxy({
   async function flagMissingKeys() {
     for (const pod of store.listActivePods()) {
       if (keyForPod(pod.pod_id)) continue;
-      const already = store.listSignals({ sessionId: pod.session_id })
-        .some((s) => s.kind === "enforcement_degraded" && s.pod_id === pod.pod_id && !s.acked);
+      const already = store.listSignals({ sessionId: pod.session_id, kind: "enforcement_degraded", unackedOnly: true })
+        .some((s) => s.pod_id === pod.pod_id);
       if (already) continue;
       await emitSignal(pod, "enforcement_degraded", pod.budget_state || "warn", null, {
         message: "Pass-through RunPod key lost (process restart). Set PURSER_RUNPOD_API_KEY or send Bearer on myself/status before new launches.",
@@ -279,8 +279,8 @@ export function createRunpodProxy({
     }
     for (const pend of pendingLaunches.values()) {
       if (pend.key || heldApiKey) continue;
-      const already = store.listSignals({ sessionId: pend.sessionId })
-        .some((s) => s.kind === "enforcement_degraded" && s.payload?.launch_tag === pend.tag && !s.acked);
+      const already = store.listSignals({ sessionId: pend.sessionId, kind: "enforcement_degraded", unackedOnly: true })
+        .some((s) => s.payload?.launch_tag === pend.tag);
       if (already) continue;
       store.recordSignal({
         podId: `pending:${pend.tag}`,
@@ -295,6 +295,12 @@ export function createRunpodProxy({
         }
       });
     }
+  }
+
+  /** Ack enforcement_degraded once every active/pending launch has a key again. */
+  function clearResolvedEnforcementDegraded() {
+    if (podsMissingKeys().length || pendingLaunchesMissingKeys().length) return 0;
+    return store.ackSignals({ kind: "enforcement_degraded" });
   }
 
   function scheduleStopRetry(podId, reason) {
@@ -376,12 +382,14 @@ export function createRunpodProxy({
     const h = hashKey(key);
     if (verifiedKeyHashes.get(h)) {
       apply();
+      clearResolvedEnforcementDegraded();
       return true;
     }
     const up = await upstream(key, { query: "{ myself { id } }" }, userAgent);
     if (!isKnownOk(up) || !up.body?.data?.myself) return false;
     verifiedKeyHashes.set(h, true);
     apply();
+    clearResolvedEnforcementDegraded();
     return true;
   }
 
@@ -532,7 +540,8 @@ export function createRunpodProxy({
       estimated_cost_per_hr: pend.estimatedHourly,
       granted_minor: granted,
       max_duration_seconds: pend.duration,
-      started_at_ms: nowFn(),
+      // Wall clock from original launch attempt, not late adoption.
+      started_at_ms: pend.createdAtMs || nowFn(),
       desired_status: podData.desiredStatus || "RUNNING",
       gpu_type_id: pend.gpuTypeId,
       hard_stop_action: hardStopAction,
@@ -541,6 +550,7 @@ export function createRunpodProxy({
       metadata: {
         balance_cap_usd: pend.balCap,
         launch_tag: pend.tag,
+        gpu_count: pend.gpuCount || 1,
         adopted_from_lost_response: true
       }
     });
@@ -704,6 +714,7 @@ export function createRunpodProxy({
     const duration = id.maxDurationHeader > 0
       ? Math.min(id.maxDurationHeader, maxDurationSeconds)
       : maxDurationSeconds;
+    // Price table is per-GPU; RunPod Pod.costPerHr is whole-pod (already × gpuCount).
     const estimatedHourly = estimateHourlyUsd(gpuTypeId, priceTable, maxCostPerHrUsd) * gpuCount;
     if (hourlyCeiling != null && estimatedHourly > hourlyCeiling) {
       return refuse(403, "over_hourly_rate",
@@ -790,7 +801,7 @@ export function createRunpodProxy({
         const pend = {
           tag: launchTag, holdId, holdToken, key,
           sessionId: id.sessionId, agentId: id.agentId, principalId: id.principalId,
-          estimatedHourly, gpuTypeId, duration, balCap, balanceFloor,
+          estimatedHourly, gpuTypeId, gpuCount, duration, balCap, balanceFloor,
           grantedMinor: auth.json.granted_minor,
           budgetState: auth.json.budget_state || "normal",
           cleanMisses: 0, firstCleanMissAtMs: null, createdAtMs: nowFn()
@@ -828,6 +839,7 @@ export function createRunpodProxy({
       }
     }
 
+    // costPerHr from RunPod is the pod total (not per-GPU); do not × gpuCount again.
     const actualHourly = Number(podData.costPerHr) > 0 ? Number(podData.costPerHr) : estimatedHourly;
 
     const trackPod = (grantedMinor, budgetState = auth.json.budget_state || "normal") => {
@@ -853,6 +865,7 @@ export function createRunpodProxy({
           cloud_type: input.cloudType,
           image_name: podData.imageName || input.imageName,
           launch_tag: launchTag,
+          gpu_count: gpuCount,
           adopted_from_lost_response: adopted
         }
       });
@@ -860,7 +873,7 @@ export function createRunpodProxy({
       epoch += 1;
     };
 
-    if (hourlyCeiling != null && actualHourly * gpuCount > hourlyCeiling) {
+    if (hourlyCeiling != null && actualHourly > hourlyCeiling) {
       // Always track first — if terminate fails the pod must stay enforceable with retries.
       trackPod(auth.json.granted_minor, "hard_stop");
       const stop = await hardStopPod(store.getPod(podData.id), key, req.headers["user-agent"], "over_hourly_rate");
@@ -1174,6 +1187,7 @@ export function createRunpodProxy({
       }
     }
     await flagMissingKeys();
+    clearResolvedEnforcementDegraded();
     await withRunpodLock(async () => {
       await retryPendingStops("purser-recover/0.5");
       for (const pod of store.listActivePods()) {
@@ -1206,6 +1220,7 @@ export function createRunpodProxy({
         const statusKey = resolveKey(req);
         if (statusKey) await adoptKey(statusKey, req.headers["user-agent"] || "purser-status/0.5");
         await flagMissingKeys();
+        clearResolvedEnforcementDegraded();
         return json(res, 200, {
           session_id: sessionId || null,
           warn_runway_minutes: warnRunwayMinutes,

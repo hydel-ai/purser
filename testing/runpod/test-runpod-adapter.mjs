@@ -661,6 +661,9 @@ await test("restart: degraded status, refuse launch until key rehydrated via sta
     const enf = ctx.proxy.enforcementStatus();
     assert.equal(enf.enforcement_degraded, true);
     assert.ok(enf.pods_missing_api_key.includes(podId));
+    assert.ok(
+      ctx.proxy.store.listSignals({ kind: "enforcement_degraded", unackedOnly: true }).length >= 1
+    );
 
     const status = await fetch(`${ctx.proxyUrl}/v1/runpod/status?session_id=sess_benten_1`);
     const st = await status.json();
@@ -679,6 +682,11 @@ await test("restart: degraded status, refuse launch until key rehydrated via sta
       headers: { Authorization: "Bearer test-runpod-key" }
     });
     assert.equal(ctx.proxy.enforcementStatus().enforcement_degraded, false);
+    assert.equal(
+      ctx.proxy.store.listSignals({ kind: "enforcement_degraded", unackedOnly: true }).length,
+      0,
+      "enforcement_degraded signals must be acked once keys return"
+    );
 
     // Rehydrated key can still meter the surviving pod
     ctx.mock.setUptime(podId, 90);
@@ -1351,6 +1359,133 @@ await test("wrong bearer on status does not replace a working pass-through key",
   }
 });
 
+await test("adopted pod wall time starts at pend.createdAtMs (not adoption time)", async () => {
+  const auth = createAuthorizer({
+    policy: policyFixture({ defaults: { per_session_minor: 50_000_000 } }),
+    dbPath: ":memory:"
+  });
+  const { server: authServer, address: authAddr } = await auth.startServer(0, "127.0.0.1");
+  const mock = createMockRunpod();
+  const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+  let now = Date.now();
+  const fetchImpl = async (url, opts) => {
+    if (String(url).includes("/graphql") && opts?.body) {
+      const q = JSON.parse(opts.body).query || "";
+      if (/podFindAndDeployOnDemand/.test(q)) {
+        throw Object.assign(new Error("upstream_timeout"), { name: "AbortError" });
+      }
+    }
+    return globalThis.fetch(url, opts);
+  };
+  const storePath = path.join(os.tmpdir(), `purser-walladopt-${Date.now()}.sqlite`);
+  const proxy = createRunpodProxy({
+    authorizerUrl: `http://127.0.0.1:${authAddr.port}`,
+    upstreamUrl: `http://127.0.0.1:${mockAddr.port}/graphql`,
+    storePath, operatorToken: auth.operatorToken, autoMeter: false, fetchImpl,
+    nowFn: () => now, maxDurationSeconds: 600, maxConcurrentPods: 4
+  });
+  const { address } = await proxy.start(0, "127.0.0.1");
+  const proxyUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const lost = await gql(proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "wall_adopt", session: "sess_wall_adopt", principal: "user_wall_adopt"
+    });
+    const tag = lost.json.errors?.[0]?.extensions?.launch_tag;
+    const createdAt = proxy.pendingLaunches.get(tag).createdAtMs;
+    now += 650_000; // 650s after a 600s max wall
+    mock.seedPod({ name: `job${LAUNCH_TAG_PREFIX}${tag}`, costPerHr: 2.09 });
+    await proxy.meterOnce({});
+    const rows = proxy.store.db.prepare(
+      "SELECT hard_stopped, started_at_ms, metadata_json FROM tracked_pods"
+    ).all();
+    const row = rows.find((r) => JSON.parse(r.metadata_json || "{}").launch_tag === tag);
+    assert.ok(row);
+    assert.equal(row.started_at_ms, createdAt, "started_at must be launch time");
+    assert.equal(row.hard_stopped, 1, "wall time past max must hard-stop on adopt");
+  } finally {
+    await proxy.close();
+    await mock.close();
+    await new Promise((r) => authServer.close(r));
+    auth.close();
+    try { fs.unlinkSync(storePath); } catch {}
+  }
+});
+
+await test("gpuCount: estimate ×N; RunPod costPerHr is pod-total (no double-count)", async () => {
+  // A100 unit 2.09 × 2 GPUs = 4.18 estimated; ceiling 5 → allow.
+  // If post-create wrongly did costPerHr×gpuCount (4.18×2), it would refuse.
+  const ctx = await setup({
+    sessionBudgetMinor: 50_000_000,
+    proxyOpts: { maxHourlyRateUsd: 5.0, maxCostPerHrUsd: 2.09, maxConcurrentPods: 2 },
+    mockOpts: { defaultCostPerHr: 2.09 }
+  });
+  try {
+    const out = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars("NVIDIA A100 80GB PCIe", { gpuCount: 2 }) },
+      { idem: "gpu2_ok" }
+    );
+    assert.equal(out.headers.get("x-agent-decision"), "allowed", JSON.stringify(out.json));
+    const podId = out.json.data.podFindAndDeployOnDemand.id;
+    assert.equal(out.json.data.podFindAndDeployOnDemand.costPerHr, 4.18);
+    assert.equal(ctx.proxy.store.getPod(podId).cost_per_hr, 4.18);
+    assert.equal(ctx.proxy.store.getPod(podId).hard_stopped, false);
+
+    // Same pod-total over ceiling on adoption path
+    const auth = createAuthorizer({
+      policy: policyFixture({ defaults: { per_session_minor: 50_000_000 } }),
+      dbPath: ":memory:"
+    });
+    const { server: authServer, address: authAddr } = await auth.startServer(0, "127.0.0.1");
+    const mock = createMockRunpod({ defaultCostPerHr: 2.09 });
+    const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+    const fetchImpl = async (url, opts) => {
+      if (String(url).includes("/graphql") && opts?.body) {
+        const q = JSON.parse(opts.body).query || "";
+        if (/podFindAndDeployOnDemand/.test(q)) {
+          throw Object.assign(new Error("upstream_timeout"), { name: "AbortError" });
+        }
+      }
+      return globalThis.fetch(url, opts);
+    };
+    const storePath = path.join(os.tmpdir(), `purser-gpuadopt-${Date.now()}.sqlite`);
+    const proxy = createRunpodProxy({
+      authorizerUrl: `http://127.0.0.1:${authAddr.port}`,
+      upstreamUrl: `http://127.0.0.1:${mockAddr.port}/graphql`,
+      storePath, operatorToken: auth.operatorToken, autoMeter: false, fetchImpl,
+      maxHourlyRateUsd: 5.0, maxCostPerHrUsd: 2.09, maxConcurrentPods: 4
+    });
+    const { address } = await proxy.start(0, "127.0.0.1");
+    const proxyUrl = `http://127.0.0.1:${address.port}`;
+    try {
+      const lost = await gql(
+        proxyUrl,
+        { query: LAUNCH_QUERY, variables: launchVars("NVIDIA A100 80GB PCIe", { gpuCount: 2 }) },
+        { idem: "gpu2_adopt", session: "sess_gpu2", principal: "user_gpu2" }
+      );
+      // Estimate 4.18 < 5 → pending allowed
+      assert.equal(lost.status, 503);
+      const tag = lost.json.errors?.[0]?.extensions?.launch_tag;
+      mock.seedPod({ name: `job${LAUNCH_TAG_PREFIX}${tag}`, costPerHr: 6 }); // pod-total over ceiling
+      await proxy.meterOnce({});
+      const row = proxy.store.db.prepare(
+        "SELECT hard_stopped, cost_per_hr, metadata_json FROM tracked_pods"
+      ).all().find((r) => JSON.parse(r.metadata_json || "{}").launch_tag === tag);
+      assert.ok(row);
+      assert.equal(row.cost_per_hr, 6);
+      assert.equal(row.hard_stopped, 1);
+    } finally {
+      await proxy.close();
+      await mock.close();
+      await new Promise((r) => authServer.close(r));
+      auth.close();
+      try { fs.unlinkSync(storePath); } catch {}
+    }
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 await test("isKnownOk: only 2xx without network/GraphQL errors", () => {
   assert.equal(isKnownOk({ status: 200, body: { data: {} } }), true);
   assert.equal(isKnownOk({ status: 201, body: {} }), true);
@@ -1516,6 +1651,10 @@ await test("pending launches persist across restart; recover marks enforcement_d
     assert.equal(proxy.pendingLaunches.has(tag), false);
     assert.ok(proxy.store.listActivePods().some((p) => p.metadata?.launch_tag === tag));
     assert.equal(proxy.enforcementStatus().enforcement_degraded, false);
+    assert.equal(
+      proxy.store.listSignals({ kind: "enforcement_degraded", unackedOnly: true }).length,
+      0
+    );
   } finally {
     await proxy.close();
     await mock.close();

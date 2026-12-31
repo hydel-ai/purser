@@ -234,14 +234,20 @@ export function createMockRunpod({
           }
         };
       }
-      const cost = body.variables?.input?.__mockCostPerHr
+      // Like real RunPod: costPerHr is the whole-pod rate (per-GPU unit × gpuCount).
+      const gpuCount = Number(input.gpuCount ?? body.variables?.input?.gpuCount ?? 1) || 1;
+      const unit = body.variables?.input?.__mockUnitCostPerHr
         ?? (gpuTypeId.includes("H100") ? 2.99 : defaultCostPerHr);
+      const cost = body.variables?.input?.__mockCostPerHr != null
+        ? Number(body.variables.input.__mockCostPerHr)
+        : unit * gpuCount;
       const id = "pod_" + crypto.randomBytes(6).toString("hex");
       const pod = {
         id,
         name: input.name || body.variables?.input?.name || "benten-job",
         desiredStatus: "RUNNING",
         costPerHr: cost,
+        gpuCount,
         imageName: input.imageName || body.variables?.input?.imageName || "runpod/pytorch",
         machine: { gpuDisplayName: gpuTypeId },
         env: envToStrings(body.variables?.input?.env || input.env || []),
