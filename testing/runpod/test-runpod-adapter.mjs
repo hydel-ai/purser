@@ -454,6 +454,309 @@ await test("agent terminate finalizes hold commit", async () => {
   }
 });
 
+await test("pass-through: meter uses remembered key; 401 does not mark stopped", async () => {
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    mockOpts: { validApiKey: "test-runpod-key" }
+  });
+  try {
+    const launch = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "passthru_key_1" }
+    );
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    assert.equal(ctx.proxy.hasPodApiKey(podId), true);
+
+    // Background meter with no explicit key must still terminate via remembered pass-through key.
+    ctx.mock.setUptime(podId, 3600);
+    await ctx.proxy.meterOnce({}); // no runpodKey — previously defaulted to "test-key" → 401
+    let tracked = ctx.proxy.store.getPod(podId);
+    assert.equal(tracked.hard_stopped, true);
+    assert.equal(ctx.mock.getPod(podId).desiredStatus, "EXITED");
+
+    // Fresh pod: failed terminate must leave tracking active
+    const launch2 = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "passthru_key_2", session: "sess_benten_2" }
+    );
+    const podId2 = launch2.json.data.podFindAndDeployOnDemand.id;
+    const fail = await ctx.proxy.hardStopPod(
+      ctx.proxy.store.getPod(podId2),
+      "wrong-key",
+      "test",
+      "forced_bad_key"
+    );
+    assert.equal(fail.ok, false);
+    tracked = ctx.proxy.store.getPod(podId2);
+    assert.equal(tracked.hard_stopped, false);
+    assert.equal(ctx.mock.getPod(podId2).desiredStatus, "RUNNING");
+    const failedSigs = ctx.proxy.store.listSignals({ sessionId: "sess_benten_2" })
+      .filter((s) => s.kind === "hard_stop_failed");
+    assert.ok(failedSigs.length >= 1);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+await test("balance floor is enforced (hard-stop when balance drops below floor)", async () => {
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    proxyOpts: { balanceCapUsd: 8 }
+  });
+  try {
+    const launch = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "floor_enforce_1" }
+    );
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+
+    await gql(ctx.proxyUrl, {
+      query: `{ myself { clientBalance currentSpendPerHr pods { id desiredStatus costPerHr runtime { uptimeInSeconds } } } }`
+    });
+    const tracked = ctx.proxy.store.getPod(podId);
+    assert.ok(tracked.balance_floor_minor != null);
+
+    // Drop RunPod balance below the registered floor; meter/observe must hard-stop.
+    ctx.mock.setBalance(1);
+    await gql(ctx.proxyUrl, {
+      query: `{ myself { clientBalance currentSpendPerHr pods { id desiredStatus costPerHr runtime { uptimeInSeconds } } } }`
+    });
+    const after = ctx.proxy.store.getPod(podId);
+    assert.equal(after.hard_stopped, true);
+    assert.equal(ctx.mock.getPod(podId).desiredStatus, "EXITED");
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+await test("hourly-rate ceiling refuses; client cannot raise max wall time", async () => {
+  const ctx = await setup({
+    sessionBudgetMinor: 50_000_000,
+    proxyOpts: { maxHourlyRateUsd: 3.0, maxDurationSeconds: 3600 },
+    mockOpts: { defaultCostPerHr: 5.0 }
+  });
+  try {
+    // Estimate for unknown GPU uses maxCostPerHrUsd (3.5) > ceiling 3.0 → refuse before upstream
+    const over = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars("NVIDIA Mystery GPU") },
+      { idem: "hourly_over_1" }
+    );
+    assert.equal(over.status, 403);
+    assert.equal(over.headers.get("x-agent-refusal-code"), "over_hourly_rate");
+    assert.equal(ctx.mock.stats().launches, 0);
+
+    // Known A100 estimate 2.09 is under ceiling, but mock returns costPerHr 5 → terminate + refuse
+    const ctx2 = await setup({
+      sessionBudgetMinor: 50_000_000,
+      proxyOpts: { maxHourlyRateUsd: 3.0, maxDurationSeconds: 3600, maxCostPerHrUsd: 2.09 },
+      mockOpts: { defaultCostPerHr: 5.0 }
+    });
+    try {
+      const actualOver = await gql(
+        ctx2.proxyUrl,
+        { query: LAUNCH_QUERY, variables: launchVars() },
+        { idem: "hourly_actual_1" }
+      );
+      assert.equal(actualOver.status, 403);
+      assert.equal(actualOver.headers.get("x-agent-refusal-code"), "over_hourly_rate");
+      assert.ok(ctx2.mock.stats().terminates >= 1);
+    } finally {
+      await ctx2.cleanup();
+    }
+
+    // Client header cannot raise wall time above policy 3600
+    const ctx3 = await setup({
+      sessionBudgetMinor: 50_000_000,
+      proxyOpts: { maxDurationSeconds: 3600 }
+    });
+    try {
+      const launch = await gql(
+        ctx3.proxyUrl,
+        { query: LAUNCH_QUERY, variables: launchVars() },
+        { idem: "wall_clamp_1", extra: { "X-Agent-Max-Duration-Seconds": "18000" } }
+      );
+      const podId = launch.json.data.podFindAndDeployOnDemand.id;
+      const tracked = ctx3.proxy.store.getPod(podId);
+      assert.equal(tracked.max_duration_seconds, 3600);
+    } finally {
+      await ctx3.cleanup();
+    }
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+await test("reconcile: external pod blocks launch; external kill releases hold", async () => {
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    proxyOpts: { maxConcurrentPods: 1 }
+  });
+  try {
+    ctx.mock.seedPod({ id: "pod_external_alive" });
+    const blocked = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "recon_block_1" }
+    );
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.headers.get("x-agent-decision"), "refused");
+    assert.equal(ctx.mock.stats().launches, 0);
+
+    ctx.mock.removePod("pod_external_alive");
+    const launch = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "recon_launch_1" }
+    );
+    assert.equal(launch.headers.get("x-agent-decision"), "allowed");
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+
+    // External termination frees the hold so the next launch works
+    ctx.mock.removePod(podId);
+    await ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    assert.equal(ctx.proxy.store.getPod(podId).hard_stopped, true);
+
+    const again = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "recon_launch_2", session: "sess_benten_recon2" }
+    );
+    assert.equal(again.headers.get("x-agent-decision"), "allowed", JSON.stringify(again.json));
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+await test("concurrency is per principal across sessions", async () => {
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    proxyOpts: { maxConcurrentPods: 1 }
+  });
+  try {
+    const a = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "prin_a", session: "sess_a", principal: "user_alice" }
+    );
+    assert.equal(a.headers.get("x-agent-decision"), "allowed");
+    const b = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "prin_b", session: "sess_b", principal: "user_alice" }
+    );
+    assert.equal(b.status, 403);
+    assert.equal(b.headers.get("x-agent-decision"), "refused");
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+await test("metering uses fresh uptime on timer (not stale watermark)", async () => {
+  const ctx = await setup({ sessionBudgetMinor: 20_000_000 });
+  try {
+    const launch = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "fresh_meter_1" }
+    );
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    ctx.mock.setUptime(podId, 600);
+    await gql(ctx.proxyUrl, {
+      query: `query($id: String!) { pod(input: { podId: $id }) { id runtime { uptimeInSeconds } } }`,
+      variables: { id: podId }
+    });
+    assert.equal(ctx.proxy.store.getPod(podId).last_uptime_seconds, 600);
+
+    // Advance remote uptime without another client poll; meterOnce must re-fetch.
+    ctx.mock.setUptime(podId, 1800);
+    await ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    const tracked = ctx.proxy.store.getPod(podId);
+    assert.equal(tracked.last_uptime_seconds, 1800);
+    assert.equal(
+      tracked.checkpointed_minor,
+      spendFromUptime({ uptimeSeconds: 1800, costPerHr: 2.09 })
+    );
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+await test("hosted /runpod proxy passes through original request (no crash)", async () => {
+  const { createHostedService } = await import("../../hosted/server.mjs");
+  const mock = createMockRunpod({ validApiKey: "test-runpod-key" });
+  const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+  const dataDir = path.join(os.tmpdir(), `purser-hosted-${Date.now()}`);
+  fs.mkdirSync(dataDir, { recursive: true });
+  const svc = await createHostedService({
+    port: 0,
+    policyPath: path.join(root, "examples/policy-default.json"),
+    dataDir,
+    autoMeter: false,
+    runpodUpstream: `http://127.0.0.1:${mockAddr.port}/graphql`,
+    runpodProxyOpts: { autoMeter: false, storePath: path.join(dataDir, "pods.sqlite") },
+    mockOpenai: true,
+    operatorToken: "op_test_hosted"
+  });
+  try {
+    const res = await fetch(`http://127.0.0.1:${svc.port}/runpod/graphql`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer test-runpod-key",
+        "X-Agent-Session": "sess_hosted"
+      },
+      body: JSON.stringify({
+        query: `{ myself { clientBalance pods { id } } }`
+      })
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.ok(typeof body.data?.myself?.clientBalance === "number");
+  } finally {
+    await svc.close();
+    await mock.close();
+    try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+await test("early checkpoint does not false-trigger budget_low with most budget left", async () => {
+  const ctx = await setup({
+    sessionBudgetMinor: 25_000_000,
+    policyOverrides: {
+      defaults: {
+        per_session_minor: 25_000_000,
+        low_budget_threshold_pct: 15,
+        low_runway_seconds: 600,
+        shutdown_reserve_minor: 500_000
+      }
+    },
+    proxyOpts: { maxDurationSeconds: 3600 }
+  });
+  try {
+    const launch = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars("NVIDIA H100 NVL") },
+      { idem: "budget_low_noise_1" }
+    );
+    assert.equal(launch.headers.get("x-agent-decision"), "allowed");
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    // Tiny early uptime → previously inflated session-age burn → false warn with ~$22 left
+    ctx.mock.setUptime(podId, 30);
+    await ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    const bud = await fetch(`${ctx.authorizerUrl}/v1/sessions/sess_benten_1/budget?agent_id=benten`);
+    const bj = await bud.json();
+    assert.ok(bj.scopes?.session?.remaining_minor > 20_000_000, JSON.stringify(bj.scopes?.session));
+    assert.notEqual(bj.budget_state, "warn");
+    assert.equal(bj.budget_low, false);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\nRunPod adapter: ${results.length - failed.length}/${results.length} passed`);
 if (failed.length) process.exit(1);

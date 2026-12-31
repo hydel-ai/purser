@@ -445,10 +445,12 @@ IETF `draft-xu-agent-spend-guardrails-00` defines a checkout-layer mandate envel
 1. Before calling RunPod, the proxy MUST `POST /v1/authorize` with `rail: "gpu"`, `payee: "api.runpod.io"`, and `estimated_max_minor` derived from a per-GPU-type price table (or configurable max $/hr) × configured max wall duration.
 2. Cost is not known until the mutation response's `costPerHr` returns. The proxy MUST true-up via `POST /v1/holds/{id}/extend` when actual `costPerHr` implies a higher grant. If true-up is refused, the proxy MUST terminate/stop the new pod and release the hold.
 3. If RunPod returns an error or null pod (e.g. GPU type unavailable), the proxy MUST `release` the hold so a client retry with a fallback GPU type can authorize independently at that type's price.
-4. The proxy MUST enforce `max_concurrent_pods` (default 1) per session/agent before authorize.
+4. The proxy MUST enforce `max_concurrent_pods` (default 1) per **principal** and against RunPod's live running pod list (§15.7) before authorize.
+5. Client headers (`X-Agent-Max-Duration-Seconds`, `X-Agent-Estimated-Max-Minor`, balance-cap) MUST NOT raise policy ceilings; they MAY only tighten them. Optional `maxHourlyRateUsd` MUST refuse (and terminate if already created) when estimate or actual `costPerHr` exceeds the ceiling.
+6. In pass-through mode the proxy MUST retain the caller's API key **in memory only** for pods it launched so background enforcement can terminate them; it MUST refuse to launch when it would be unable to enforce a hard stop. Keys MUST NEVER be written to disk, SQLite, or logs.
 
 ### 15.3 Metering
-1. Spend MUST be computed as `ceil((uptimeInSeconds / 3600) * costPerHr * 10^scale)` minor units from `pod` / `myself` observations (Benten polls ~5s while waiting for SSH; the proxy also meters on a timer).
+1. Spend MUST be computed as `ceil((uptimeInSeconds / 3600) * costPerHr * 10^scale)` minor units from **fresh** `pod` / `myself` observations (Benten polls ~5s while waiting for SSH; the proxy also meters on a timer and MUST re-query uptime rather than reuse a stale watermark alone).
 2. Incremental spend MUST be recorded with `POST /v1/holds/{id}/checkpoint` (idempotent per uptime watermark).
 3. Hold leases MUST be extended periodically so long jobs (0.5–3h) do not expire mid-run.
 4. Tracked pods MUST be durable across proxy restarts; on recovery the proxy MUST re-query running pods and resume metering.
@@ -456,21 +458,25 @@ IETF `draft-xu-agent-spend-guardrails-00` defines a checkout-layer mandate envel
 ### 15.4 Checkpoint signals & hard stop
 1. **Warn runway** is configured in **minutes** (default 10), not only as a dollar threshold. When estimated runway ≤ warn minutes, the proxy MUST emit a `warn` checkpoint signal (webhook and/or `GET /v1/runpod/status`).
 2. Soft-stop runway defaults to half the warn minutes (configurable). Soft-stop MUST emit a `soft_stop` signal so the agent can pull partial results (batch jobs have no mid-job resume; anything left on the volume after terminate is lost).
-3. At `hard_stop` (budget exhausted, runway ≤ 0, max wall time, or operator kill), the proxy MUST default to `podTerminate` (Benten never uses `podStop`). Implementations MAY offer `podStop` via config (`hard_stop_action: "stop"`).
+3. At `hard_stop` (budget exhausted, runway ≤ 0, max wall time, balance floor, or operator kill), the proxy MUST default to `podTerminate` (Benten never uses `podStop`). Implementations MAY offer `podStop` via config (`hard_stop_action: "stop"`).
 4. After hard stop / client terminate, the proxy MUST `commit` the hold with `settlement_ref: "runpod:{podId}"`.
+5. The proxy MUST NOT mark a pod stopped unless RunPod accepted the terminate/stop (or the pod is already absent/EXITED). On failure it MUST surface a `hard_stop_failed` signal and leave the hold active for retry.
 
 ### 15.5 Balance-floor mode
-When `X-Agent-Balance-Cap-Usd` (or proxy config `balanceCapUsd`) is set, the first `myself { clientBalance }` observation MUST register `balance_floor_minor = clientBalance_minor - cap_minor` (e.g. cap $8 from $63.85 → floor $55.85). Subsequent metering MUST treat the floor as an additional stop constraint alongside the Purser session/agent budget.
+When `X-Agent-Balance-Cap-Usd` (or proxy config `balanceCapUsd`) is set, the first `myself { clientBalance }` observation MUST register `balance_floor_minor = clientBalance_minor - cap_minor` (e.g. cap $8 from $63.85 → floor $55.85). Subsequent metering MUST treat the floor as an additional stop constraint alongside the Purser session/agent budget (hard-stop when `clientBalance_minor <= balance_floor_minor`).
 
 ### 15.6 Allowlist pass-through
 Read-only queries on an allowlist (`myself`, `pod`, `pods`, `gpuTypes`, etc.) MAY be forwarded unchanged (aside from metering side effects on status responses). Launch and stop mutations are special-cased (§15.2–15.4). Any other GraphQL mutation MUST be refused (`operation_not_allowed`) and MUST NOT be forwarded.
+
+### 15.7 Live pod reconciliation
+Before each launch authorize and on each meter tick, the proxy MUST query `myself { pods }` and: (a) finalize/commit any tracked pod that is missing or `EXITED` on RunPod (so external kills release holds); (b) count still-running remote pods toward `max_concurrent_pods` even if Purser did not launch them.
 
 ---
 
 ## 16. Local Hosted Stack & Public Demo (Informative — v0.5)
 
-1. **Zero-config local stack** (`npx @hydel-ai/purser` / `npm run start:hosted`): one process serves the dashboard, authorizer (`/v1/*`), OpenAI proxy (`/openai/v1/*`), and RunPod proxy (`/runpod/*`) with SQLite by default and `examples/policy-default.json`.
-2. **Operator token:** minted per process (or `PURSER_OPERATOR_TOKEN`). Printed at startup. Required for kill, balances, refunds, and pod kill/extend. Upstream provider keys remain pass-through and MUST NOT be persisted.
+1. **Zero-config local stack** (`npx @hydel-ai/purser` / `npm run start:hosted`): one process serves the dashboard, authorizer (`/v1/*`), OpenAI proxy (`/openai/v1/*`), and RunPod proxy (`/runpod/*`) with SQLite by default and `examples/policy-default.json`. Port via `PURSER_PORT` / `--port`; policy via `PURSER_POLICY` / `--policy`.
+2. **Operator token:** minted per process (or `PURSER_OPERATOR_TOKEN`). Required for kill, balances, refunds, and pod kill/extend. MUST NOT be printed at startup. Upstream provider keys remain pass-through and MUST NOT be persisted.
 3. **Public demo site** (`app/`): marketing simulation only. `/api/v1`, `/api/openai`, and `/api/runpod` MUST refuse with `demo_mode`. The live demo drives the real authorizer in memory with fake agents; it MUST NOT accept API keys or proxy real spend.
 4. **Hosted multi-tenant product** (Auth.js, projects, `psk_` keys) is deferred — see `ROADMAP.md`.
 

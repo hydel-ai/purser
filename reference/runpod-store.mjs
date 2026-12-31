@@ -122,11 +122,12 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     return row ? hydrate(row) : null;
   }
 
-  function listActivePods({ sessionId, agentId } = {}) {
+  function listActivePods({ sessionId, agentId, principalId } = {}) {
     let sql = "SELECT * FROM tracked_pods WHERE hard_stopped = 0";
     const params = [];
     if (sessionId) { sql += " AND session_id = ?"; params.push(sessionId); }
     if (agentId) { sql += " AND agent_id = ?"; params.push(agentId); }
+    if (principalId) { sql += " AND principal_id = ?"; params.push(principalId); }
     return db.prepare(sql + " ORDER BY started_at_ms ASC").all(...params).map(hydrate);
   }
 

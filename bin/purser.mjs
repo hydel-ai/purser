@@ -3,6 +3,7 @@
  * Zero-config Purser: SQLite ledger + OpenAI/RunPod proxies + dashboard.
  *   npx @hydel-ai/purser
  *   npm run start:hosted
+ *   node bin/purser.mjs --policy examples/policy-benten.json --port 8792
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,14 +17,17 @@ function arg(flag, fallback) {
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
 }
 
-const port = Number(arg("--port", process.env.PORT || process.env.PURSER_PORT || 8790));
+const port = Number(arg("--port", process.env.PURSER_PORT || process.env.PORT || 8790));
 const host = arg("--host", process.env.PURSER_HOST || "127.0.0.1");
+const policyPath = path.resolve(
+  arg("--policy", process.env.PURSER_POLICY || path.join(root, "examples/policy-default.json"))
+);
 const openBrowser = !process.argv.includes("--no-open");
 
 const svc = await createHostedService({
   port,
   host,
-  policyPath: path.join(root, "examples/policy-default.json")
+  policyPath
 });
 
 const base = `http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${svc.port}`;
@@ -34,8 +38,9 @@ console.log("  Purser is running");
 console.log(`  Dashboard  ${base}/`);
 console.log(`  OpenAI     ${base}/openai/v1`);
 console.log(`  RunPod     ${base}/runpod/graphql`);
-console.log(`  Budget     $20 / session (edit examples/policy-default.json)`);
-console.log(`  Operator   ${svc.operatorToken}`);
+console.log(`  Policy     ${policyPath}`);
+console.log(`  Budget     see policy defaults.per_session_minor`);
+console.log("  Operator   token minted (set PURSER_OPERATOR_TOKEN to pin; not printed)");
 console.log("");
 console.log("  Next — point your agent at the proxy and add a session header:");
 console.log("");

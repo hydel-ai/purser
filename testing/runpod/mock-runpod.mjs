@@ -13,6 +13,8 @@ export function createMockRunpod({
   unavailableGpuTypes = new Set(),
   /** Advance uptime automatically based on wall clock from launch. */
   autoUptime = true,
+  /** When set, only this Bearer token is accepted (others → 401). */
+  validApiKey = null,
   nowFn = () => Date.now()
 } = {}) {
   const pods = new Map();
@@ -208,6 +210,11 @@ export function createMockRunpod({
       res.writeHead(401, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ errors: [{ message: "unauthorized" }] }));
     }
+    const token = auth.slice(7).trim();
+    if (validApiKey != null && token !== validApiKey) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ errors: [{ message: "unauthorized" }] }));
+    }
     const out = handle(body);
     res.writeHead(out.status, { "Content-Type": "application/json" });
     res.end(JSON.stringify(out.body));
@@ -235,6 +242,30 @@ export function createMockRunpod({
     return pods.get(id);
   }
 
+  /** Simulate a pod disappearing outside Purser (watchdog / console kill). */
+  function removePod(id) {
+    pods.delete(id);
+  }
+
+  /** Seed a running pod Purser never launched. */
+  function seedPod(partial = {}) {
+    const id = partial.id || ("pod_ext_" + crypto.randomBytes(4).toString("hex"));
+    const pod = {
+      id,
+      name: partial.name || "external",
+      desiredStatus: partial.desiredStatus || "RUNNING",
+      costPerHr: partial.costPerHr ?? defaultCostPerHr,
+      imageName: partial.imageName || "runpod/pytorch",
+      machine: partial.machine || { gpuDisplayName: "NVIDIA A100 80GB PCIe" },
+      startedAtMs: nowFn(),
+      baseUptime: partial.uptimeSeconds || 0,
+      uptimeSeconds: partial.uptimeSeconds || 0,
+      ports: partial.ports || []
+    };
+    pods.set(id, pod);
+    return pod;
+  }
+
   return {
     server,
     start,
@@ -243,6 +274,8 @@ export function createMockRunpod({
     setUptime,
     setBalance,
     getPod,
+    removePod,
+    seedPod,
     stats: () => ({ launches, terminates, queries, clientBalance, spendPerHr: spendPerHr() }),
     unavailableGpuTypes
   };
