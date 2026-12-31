@@ -31,8 +31,8 @@ function contentType(filePath) {
   return "application/octet-stream";
 }
 
-async function proxyTo(targetBase, req, res, stripPrefix = "") {
-  const url = new URL(req.url, "http://localhost");
+async function proxyTo(targetBase, req, res, stripPrefix = "", mappedUrl = null) {
+  const url = new URL(mappedUrl ?? req.url, "http://localhost");
   let destPath = url.pathname + url.search;
   if (stripPrefix && destPath.startsWith(stripPrefix)) destPath = destPath.slice(stripPrefix.length) || "/";
   const chunks = [];
@@ -55,7 +55,7 @@ async function proxyTo(targetBase, req, res, stripPrefix = "") {
 }
 
 export async function createHostedService(options = {}) {
-  const port = Number(options.port || envVar("PORT") || 8790);
+  const port = Number(options.port ?? envVar("PORT") ?? process.env.PORT ?? 8790);
   const host = options.host || "127.0.0.1";
   const policyPath = options.policyPath || path.join(root, "examples/policy-default.json");
   const policy = options.policy || JSON.parse(fs.readFileSync(policyPath, "utf8"));
@@ -64,7 +64,7 @@ export async function createHostedService(options = {}) {
 
   const operatorToken = resolveOperatorToken(options.operatorToken);
   const databaseUrl = options.databaseUrl || envVar("DATABASE_URL") || "";
-  const dataDir = path.join(root, "hosted-data");
+  const dataDir = options.dataDir || path.join(root, "hosted-data");
   fs.mkdirSync(dataDir, { recursive: true });
 
   const authorizer = createAuthorizer({
@@ -87,6 +87,8 @@ export async function createHostedService(options = {}) {
   const { server: openaiServer, address: openaiAddr } = await openai.start(0, "127.0.0.1");
   const openaiUrl = `http://127.0.0.1:${openaiAddr.port}`;
 
+  const maxHourly = process.env.PURSER_RUNPOD_MAX_HOURLY_USD
+    ? Number(process.env.PURSER_RUNPOD_MAX_HOURLY_USD) : null;
   const runpod = createRunpodProxy({
     authorizerUrl,
     upstreamUrl: options.runpodUpstream || process.env.PURSER_RUNPOD_UPSTREAM || "https://api.runpod.io/graphql",
@@ -95,6 +97,7 @@ export async function createHostedService(options = {}) {
     warnRunwayMinutes: Number(process.env.PURSER_RUNPOD_WARN_MINUTES || 10),
     maxConcurrentPods: Number(process.env.PURSER_RUNPOD_MAX_CONCURRENT || 1),
     maxDurationSeconds: Number(process.env.PURSER_RUNPOD_MAX_DURATION_SECONDS || 3 * 3600),
+    maxHourlyRateUsd: maxHourly,
     hardStopAction: process.env.PURSER_RUNPOD_HARD_STOP || "terminate",
     balanceCapUsd: process.env.PURSER_RUNPOD_BALANCE_CAP_USD
       ? Number(process.env.PURSER_RUNPOD_BALANCE_CAP_USD) : null,
@@ -105,6 +108,8 @@ export async function createHostedService(options = {}) {
   });
   const { server: runpodServer, address: runpodAddr } = await runpod.start(0, "127.0.0.1");
   const runpodUrl = `http://127.0.0.1:${runpodAddr.port}`;
+  // After restart, surface enforcement_degraded for tracked pods lacking an in-memory key.
+  await runpod.recover(process.env.PURSER_RUNPOD_API_KEY || "").catch(() => {});
 
   function isOperator(req) {
     return (req.headers["x-operator-token"] || "") === operatorToken;
@@ -173,9 +178,13 @@ export async function createHostedService(options = {}) {
           if (rows?.length) holds = rows;
         } catch { /* postgres may not expose sync prepare */ }
 
+        const enforcement = typeof runpod.enforcementStatus === "function"
+          ? runpod.enforcementStatus()
+          : { enforcement_degraded: false };
         return send(res, 200, {
           budget, holds, pods, signals, receipts: receipts.slice(0, 50),
-          sample_data: Boolean(budget?.sample)
+          sample_data: Boolean(budget?.sample),
+          enforcement
         }, { "Cache-Control": "no-store" });
       }
 
@@ -197,7 +206,7 @@ export async function createHostedService(options = {}) {
       if (url.pathname.startsWith("/openai/")) return proxyTo(openaiUrl, req, res, "/openai");
       if (url.pathname.startsWith("/runpod")) {
         const mapped = req.url.replace(/^\/runpod/, "") || "/";
-        return proxyTo(runpodUrl, { ...req, url: mapped }, res);
+        return proxyTo(runpodUrl, req, res, "", mapped);
       }
 
       let rel = url.pathname === "/" ? "/index.html" : path.normalize(url.pathname).replace(/^(\.\.[/\\])+/, "");
@@ -214,9 +223,10 @@ export async function createHostedService(options = {}) {
   });
 
   await new Promise((resolve) => server.listen(port, host, resolve));
+  const boundPort = server.address().port;
 
   return {
-    server, port, host, authorizer, authorizerUrl, openaiUrl, runpod, runpodUrl, operatorToken,
+    server, port: boundPort, host, authorizer, authorizerUrl, openaiUrl, runpod, runpodUrl, operatorToken,
     async close() {
       await new Promise((r) => server.close(r));
       await runpod.close();

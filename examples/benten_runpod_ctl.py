@@ -9,9 +9,14 @@ import os
 import requests
 
 # Was: "https://api.runpod.io/graphql"
-GQL_URL = os.environ.get("PURSER_RUNPOD_URL", "http://127.0.0.1:8790/runpod/graphql")
-RUNPOD_API_KEY = os.environ["RUNPOD_API_KEY"]
-SESSION_ID = os.environ.get("X_AGENT_SESSION", "sess_benten_demo")
+GQL_URL = os.environ.get(
+    "PURSER_GQL_URL",
+    os.environ.get("PURSER_RUNPOD_URL", "http://127.0.0.1:8790/runpod/graphql"),
+)
+# Key env name is configurable; default matches README (RUNPOD_API_KEY).
+_KEY_ENV = os.environ.get("PURSER_RUNPOD_KEY_ENV", "RUNPOD_API_KEY")
+RUNPOD_API_KEY = os.environ[_KEY_ENV]
+SESSION_ID = os.environ.get("X_AGENT_SESSION", os.environ.get("PURSER_SESSION", "sess_benten_demo"))
 
 LAUNCH = """
 mutation($input: PodFindAndDeployOnDemandInput!) {

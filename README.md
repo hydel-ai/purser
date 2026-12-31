@@ -9,10 +9,12 @@
 ```bash
 npx @hydel-ai/purser
 # or from a clone: npm run start:hosted
+# custom policy / port (8790 may already be taken):
+#   PURSER_PORT=8792 npx @hydel-ai/purser --policy examples/policy-benten.json
 # or: docker build -t purser . && docker run --rm -p 8790:8790 purser
 ```
 
-SQLite by default, `$20` session budget, dashboard at **http://127.0.0.1:8790/**. The process prints a copy-paste `curl` for one metered OpenAI-style request.
+SQLite by default, `$20` session budget, dashboard at **http://127.0.0.1:8790/** (or `PURSER_PORT`). The process prints a copy-paste `curl` for one metered OpenAI-style request. The operator token is minted per process and is **not** printed; set `PURSER_OPERATOR_TOKEN` to pin it.
 
 ### 2. Point your agent at it
 
@@ -41,13 +43,34 @@ const client = new OpenAI({
 **RunPod GraphQL**
 
 ```python
-GQL_URL = "http://127.0.0.1:8790/runpod/graphql"
-# headers: Authorization (your RunPod key) + X-Agent-Session
+import os
+GQL_URL = os.environ.get("PURSER_GQL_URL", "http://127.0.0.1:8790/runpod/graphql")
+# Authorization: Bearer $RUNPOD_API_KEY  (pass-through; never persisted)
+# X-Agent-Session: $PURSER_SESSION (default sess_demo)
 ```
+
+See `examples/benten_runpod_ctl.py`. Override the key env name with `PURSER_RUNPOD_KEY_ENV` (default `RUNPOD_API_KEY`).
 
 ### 3. Set a budget
 
-Default is `$20 / session` in `examples/policy-default.json` (`defaults.per_session_minor`). Edit and restart. (Benten-shaped budgets: `examples/policy-benten.json`.)
+Default is `$20 / session` in `examples/policy-default.json` (`defaults.per_session_minor`). Edit and restart, or pass `--policy` / `PURSER_POLICY`. (Benten-shaped budgets: `examples/policy-benten.json`.)
+
+### Environment
+
+| Var | Role |
+|---|---|
+| `PURSER_PORT` / `--port` | Listen port (default `8790`) |
+| `PURSER_HOST` / `--host` | Bind address (default `127.0.0.1`) |
+| `PURSER_POLICY` / `--policy` | Path to policy JSON |
+| `PURSER_OPERATOR_TOKEN` | Pin operator token (otherwise minted, not printed) |
+| `PURSER_GQL_URL` / `PURSER_RUNPOD_URL` | Client: Purser RunPod GraphQL URL |
+| `PURSER_SESSION` | Client: `X-Agent-Session` value |
+| `RUNPOD_API_KEY` | Client: pass-through RunPod key (`PURSER_RUNPOD_KEY_ENV` to rename) |
+| `PURSER_RUNPOD_API_KEY` | Optional **held** RunPod key (survives restart; recommended when Purser must enforce stop without a live client). Pass-through keys are memory-only: after a Purser restart, status shows `enforcement_degraded` and launches for that principal are refused until a Bearer key is presented on `myself`/`status` (or this held key is set). |
+| `PURSER_RUNPOD_MAX_HOURLY_USD` | Optional hard ceiling on $/hr |
+| `PURSER_RUNPOD_BALANCE_CAP_USD` | Optional RunPod balance-floor cap |
+| `PURSER_RUNPOD_MAX_DURATION_SECONDS` | Max wall time (client headers cannot raise it) |
+| `PURSER_RUNPOD_MAX_CONCURRENT` | Max concurrent pods per principal / account |
 
 ---
 

@@ -45,6 +45,34 @@ const SCHEMA = `
     created_at_ms INTEGER NOT NULL,
     acked INTEGER NOT NULL DEFAULT 0
   );
+
+  CREATE TABLE IF NOT EXISTS pending_stops (
+    pod_id TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS pending_launches (
+    tag TEXT PRIMARY KEY,
+    hold_id TEXT NOT NULL,
+    hold_token TEXT,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    estimated_hourly REAL,
+    gpu_type_id TEXT,
+    duration_seconds INTEGER,
+    granted_minor INTEGER,
+    budget_state TEXT,
+    balance_floor_minor INTEGER,
+    bal_cap REAL,
+    clean_misses INTEGER NOT NULL DEFAULT 0,
+    first_clean_miss_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+  );
 `;
 
 function hydrate(row) {
@@ -122,11 +150,12 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     return row ? hydrate(row) : null;
   }
 
-  function listActivePods({ sessionId, agentId } = {}) {
+  function listActivePods({ sessionId, agentId, principalId } = {}) {
     let sql = "SELECT * FROM tracked_pods WHERE hard_stopped = 0";
     const params = [];
     if (sessionId) { sql += " AND session_id = ?"; params.push(sessionId); }
     if (agentId) { sql += " AND agent_id = ?"; params.push(agentId); }
+    if (principalId) { sql += " AND principal_id = ?"; params.push(principalId); }
     return db.prepare(sql + " ORDER BY started_at_ms ASC").all(...params).map(hydrate);
   }
 
@@ -155,10 +184,11 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     return { signal_id, pod_id: podId, session_id: sessionId, kind, budget_state: budgetState, runway_seconds: runwaySeconds, created_at_ms, payload };
   }
 
-  function listSignals({ sessionId, unackedOnly = false } = {}) {
+  function listSignals({ sessionId, unackedOnly = false, kind } = {}) {
     let sql = "SELECT * FROM checkpoint_signals WHERE 1=1";
     const params = [];
     if (sessionId) { sql += " AND session_id = ?"; params.push(sessionId); }
+    if (kind) { sql += " AND kind = ?"; params.push(kind); }
     if (unackedOnly) sql += " AND acked = 0";
     return db.prepare(sql + " ORDER BY created_at_ms DESC LIMIT 200").all(...params).map((r) => ({
       signal_id: r.signal_id,
@@ -173,6 +203,100 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     }));
   }
 
+  /** Mark matching unacked signals resolved (acked=1). */
+  function ackSignals({ kind, sessionId } = {}) {
+    let sql = "UPDATE checkpoint_signals SET acked = 1 WHERE acked = 0";
+    const params = [];
+    if (kind) { sql += " AND kind = ?"; params.push(kind); }
+    if (sessionId) { sql += " AND session_id = ?"; params.push(sessionId); }
+    return db.prepare(sql).run(...params).changes;
+  }
+
+  function upsertPendingStop({ podId, reason, attempts, nextAtMs }) {
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO pending_stops (pod_id, reason, attempts, next_at_ms, updated_at_ms)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(pod_id) DO UPDATE SET
+        reason = excluded.reason, attempts = excluded.attempts,
+        next_at_ms = excluded.next_at_ms, updated_at_ms = excluded.updated_at_ms
+    `).run(podId, reason, attempts, nextAtMs, now);
+  }
+
+  function listPendingStops() {
+    return db.prepare("SELECT pod_id, reason, attempts, next_at_ms FROM pending_stops").all()
+      .map((r) => ({ podId: r.pod_id, reason: r.reason, attempts: r.attempts, nextAtMs: r.next_at_ms }));
+  }
+
+  function deletePendingStop(podId) {
+    db.prepare("DELETE FROM pending_stops WHERE pod_id = ?").run(podId);
+  }
+
+  function upsertPendingLaunch(row) {
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO pending_launches (
+        tag, hold_id, hold_token, session_id, agent_id, principal_id,
+        estimated_hourly, gpu_type_id, duration_seconds, granted_minor, budget_state,
+        balance_floor_minor, bal_cap, clean_misses, first_clean_miss_at_ms,
+        created_at_ms, updated_at_ms
+      ) VALUES (
+        @tag, @hold_id, @hold_token, @session_id, @agent_id, @principal_id,
+        @estimated_hourly, @gpu_type_id, @duration_seconds, @granted_minor, @budget_state,
+        @balance_floor_minor, @bal_cap, @clean_misses, @first_clean_miss_at_ms,
+        @created_at_ms, @updated_at_ms
+      )
+      ON CONFLICT(tag) DO UPDATE SET
+        clean_misses = excluded.clean_misses,
+        first_clean_miss_at_ms = excluded.first_clean_miss_at_ms,
+        updated_at_ms = excluded.updated_at_ms
+    `).run({
+      tag: row.tag,
+      hold_id: row.holdId,
+      hold_token: row.holdToken || null,
+      session_id: row.sessionId,
+      agent_id: row.agentId,
+      principal_id: row.principalId,
+      estimated_hourly: row.estimatedHourly ?? null,
+      gpu_type_id: row.gpuTypeId || null,
+      duration_seconds: row.duration ?? null,
+      granted_minor: row.grantedMinor ?? null,
+      budget_state: row.budgetState || "normal",
+      balance_floor_minor: row.balanceFloor ?? null,
+      bal_cap: row.balCap ?? null,
+      clean_misses: row.cleanMisses ?? 0,
+      first_clean_miss_at_ms: row.firstCleanMissAtMs ?? null,
+      created_at_ms: row.createdAtMs ?? now,
+      updated_at_ms: now
+    });
+  }
+
+  function listPendingLaunches() {
+    return db.prepare("SELECT * FROM pending_launches").all().map((r) => ({
+      tag: r.tag,
+      holdId: r.hold_id,
+      holdToken: r.hold_token,
+      sessionId: r.session_id,
+      agentId: r.agent_id,
+      principalId: r.principal_id,
+      estimatedHourly: r.estimated_hourly,
+      gpuTypeId: r.gpu_type_id,
+      duration: r.duration_seconds,
+      grantedMinor: r.granted_minor,
+      budgetState: r.budget_state,
+      balanceFloor: r.balance_floor_minor,
+      balCap: r.bal_cap,
+      cleanMisses: r.clean_misses,
+      firstCleanMissAtMs: r.first_clean_miss_at_ms,
+      createdAtMs: r.created_at_ms,
+      key: "" // never persisted
+    }));
+  }
+
+  function deletePendingLaunch(tag) {
+    db.prepare("DELETE FROM pending_launches WHERE tag = ?").run(tag);
+  }
+
   return {
     db,
     upsertPod,
@@ -183,6 +307,13 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     markHardStopped,
     recordSignal,
     listSignals,
+    ackSignals,
+    upsertPendingStop,
+    listPendingStops,
+    deletePendingStop,
+    upsertPendingLaunch,
+    listPendingLaunches,
+    deletePendingLaunch,
     close: () => db.close()
   };
 }
