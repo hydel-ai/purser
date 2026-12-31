@@ -1,22 +1,19 @@
-import { stackFromRequest } from "../../../../lib/proxy-auth.mjs";
-import { proxyFetch } from "../../../../lib/stacks.mjs";
-
 export const dynamic = "force-dynamic";
 
-async function handle(req) {
-  const { error, stack } = await stackFromRequest(req);
-  if (error) return error;
-  const up = await proxyFetch(stack.openaiUrl, req, "/api/openai");
-  const buf = Buffer.from(await up.arrayBuffer());
-  const headers = new Headers();
-  up.headers.forEach((v, k) => {
-    if (!["transfer-encoding", "content-encoding", "content-length"].includes(k)) headers.set(k, v);
-  });
-  return new Response(buf, { status: up.status, headers });
+function refuse() {
+  return Response.json(
+    {
+      error: "forbidden",
+      code: "demo_mode",
+      message:
+        "No real OpenAI proxy on the public demo. Run locally: npx @hydel-ai/purser — then use http://127.0.0.1:8790/openai/v1"
+    },
+    { status: 403 }
+  );
 }
 
-export const GET = handle;
-export const POST = handle;
-export const PUT = handle;
-export const PATCH = handle;
-export const DELETE = handle;
+export const GET = refuse;
+export const POST = refuse;
+export const PUT = refuse;
+export const PATCH = refuse;
+export const DELETE = refuse;

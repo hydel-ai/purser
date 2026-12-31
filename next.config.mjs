@@ -1,6 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  serverExternalPackages: ["@electric-sql/pglite", "pg", "embedded-postgres"]
+  serverExternalPackages: ["pg", "node:sqlite"]
 };
 
 export default nextConfig;

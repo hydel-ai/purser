@@ -1,9 +1,8 @@
 import "./globals.css";
-import Providers from "./providers";
 
 export const metadata = {
   title: "Purser",
-  description: "Agent spend control and observability"
+  description: "Hold money before an AI agent spends it. Meter while it runs. Warn, then stop."
 };
 
 export default function RootLayout({ children }) {
@@ -23,9 +22,7 @@ export default function RootLayout({ children }) {
           rel="stylesheet"
         />
       </head>
-      <body>
-        <Providers>{children}</Providers>
-      </body>
+      <body>{children}</body>
     </html>
   );
 }

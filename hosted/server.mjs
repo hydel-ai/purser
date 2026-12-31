@@ -228,11 +228,9 @@ export async function createHostedService(options = {}) {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const svc = await createHostedService();
-  console.log(`Purser hosted on http://${svc.host}:${svc.port}`);
-  console.log(`  Dashboard   /`);
-  console.log(`  Authorizer  /v1/authorize`);
-  console.log(`  OpenAI      /openai/v1/chat/completions`);
-  console.log(`  RunPod      /runpod/graphql`);
-  console.log(`  Operator token: ${svc.operatorToken}`);
+  // Prefer the CLI banner (`bin/purser.mjs` / `npx @hydel-ai/purser`).
+  const { spawn } = await import("node:child_process");
+  const bin = path.join(root, "bin/purser.mjs");
+  const child = spawn(process.execPath, [bin, ...process.argv.slice(2)], { stdio: "inherit" });
+  child.on("exit", (code) => process.exit(code ?? 0));
 }
