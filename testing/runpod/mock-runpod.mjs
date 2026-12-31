@@ -1,19 +1,162 @@
 #!/usr/bin/env node
 /**
  * Mock RunPod GraphQL server for Purser adapter tests.
- * Speaks the Benten shapes: podFindAndDeployOnDemand, myself, pod, podTerminate.
+ * Enforces real RunPod field shapes (Pod.env is [String] — no subfields).
  */
 import http from "node:http";
 import crypto from "node:crypto";
 
+/**
+ * Subset of https://graphql-spec.runpod.io/ used by Purser.
+ * Leaf / list-of-leaf types must not have selection sets.
+ */
+const SCHEMA = {
+  Query: {
+    myself: "User",
+    pod: "Pod",
+    gpuTypes: "[GpuType]"
+  },
+  Mutation: {
+    podFindAndDeployOnDemand: "Pod",
+    podRentInterruptable: "Pod",
+    podTerminate: "Void",
+    podStop: "Pod"
+  },
+  User: {
+    id: "String",
+    clientBalance: "Float",
+    currentSpendPerHr: "Float",
+    pods: "[Pod]"
+  },
+  Pod: {
+    id: "String",
+    name: "String",
+    desiredStatus: "String",
+    costPerHr: "Float",
+    imageName: "String",
+    env: "[String]", // real RunPod: list of "KEY=value" — NOT EnvironmentVariable
+    runtime: "PodRuntime",
+    machine: "PodMachineInfo"
+  },
+  PodRuntime: {
+    uptimeInSeconds: "Int",
+    ports: "[PodRuntimePorts]"
+  },
+  PodRuntimePorts: {
+    ip: "String",
+    isIpPublic: "Boolean",
+    privatePort: "Int",
+    publicPort: "Int",
+    type: "String"
+  },
+  PodMachineInfo: {
+    gpuDisplayName: "String"
+  },
+  GpuType: {
+    id: "String",
+    displayName: "String",
+    memoryInGb: "Int"
+  }
+};
+
+function isLeafType(t) {
+  if (!t || t === "Void") return true;
+  const base = t.replace(/^\[|\]!?$/g, "").replace(/!$/, "");
+  return ["String", "Float", "Int", "Boolean", "ID", "Void"].includes(base);
+}
+
+/** Validate selection sets against SCHEMA; mirrors RunPod's "must not have a selection" errors. */
+export function validateRunpodQuery(query = "") {
+  let q = String(query).replace(/#[^\n]*/g, "").replace(/"(?:\\.|[^"\\])*"/g, '""');
+  // Strip (...) argument lists so braces only mark selection sets.
+  while (/\([^()]*\)/.test(q)) q = q.replace(/\([^()]*\)/g, " ");
+
+  function parseSet(s, typeName) {
+    const fields = SCHEMA[typeName];
+    if (!fields) return `Unknown type ${typeName}`;
+    let i = 0;
+    while (i < s.length) {
+      while (i < s.length && /\s|,/.test(s[i])) i += 1;
+      if (i >= s.length || s[i] === "}") break;
+      if (s.slice(i, i + 2) === "...") {
+        // skip fragment spreads
+        while (i < s.length && s[i] !== "{" && /[^\s{]/.test(s[i])) i += 1;
+        if (s[i] === "{") {
+          let depth = 0; const start = i;
+          for (; i < s.length; i += 1) {
+            if (s[i] === "{") depth += 1;
+            else if (s[i] === "}") {
+              depth -= 1;
+              if (depth === 0) { i += 1; break; }
+            }
+          }
+          void start;
+        }
+        continue;
+      }
+      const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s.slice(i));
+      if (!m) return `Invalid selection in ${typeName}`;
+      const name = m[0];
+      i += name.length;
+      while (i < s.length && /\s/.test(s[i])) i += 1;
+      const hasSel = s[i] === "{";
+      if (!(name in fields)) {
+        return `Cannot query field "${name}" on type "${typeName}".`;
+      }
+      const ft = fields[name];
+      if (hasSel) {
+        if (isLeafType(ft)) {
+          return `Field "${name}" must not have a selection since type "${ft}" has no subfields.`;
+        }
+        let depth = 0; const start = i;
+        for (; i < s.length; i += 1) {
+          if (s[i] === "{") depth += 1;
+          else if (s[i] === "}") {
+            depth -= 1;
+            if (depth === 0) { i += 1; break; }
+          }
+        }
+        const inner = s.slice(start + 1, i - 1);
+        const child = ft.replace(/^\[|\]!?$/g, "").replace(/!$/, "");
+        const err = parseSet(inner, child);
+        if (err) return err;
+      } else if (!isLeafType(ft)) {
+        return `Field "${name}" of type "${ft}" must have a selection of subfields.`;
+      }
+    }
+    return null;
+  }
+
+  const root = /\bmutation\b/i.test(q) ? "Mutation" : "Query";
+  // Find top-level selection after operation
+  const brace = q.indexOf("{");
+  if (brace < 0) return { ok: true };
+  let depth = 0; let end = brace;
+  for (let i = brace; i < q.length; i += 1) {
+    if (q[i] === "{") depth += 1;
+    else if (q[i] === "}") {
+      depth -= 1;
+      if (depth === 0) { end = i; break; }
+    }
+  }
+  const err = parseSet(q.slice(brace + 1, end), root);
+  return err ? { ok: false, message: err } : { ok: true };
+}
+
+function envToStrings(env) {
+  if (!Array.isArray(env)) return [];
+  return env.map((e) => {
+    if (typeof e === "string") return e;
+    if (e && typeof e === "object" && e.key != null) return `${e.key}=${e.value ?? ""}`;
+    return String(e);
+  });
+}
+
 export function createMockRunpod({
   initialBalanceUsd = 63.85,
   defaultCostPerHr = 2.09,
-  /** Set of gpuTypeIds that fail to launch (simulates unavailable). */
   unavailableGpuTypes = new Set(),
-  /** Advance uptime automatically based on wall clock from launch. */
   autoUptime = true,
-  /** When set, only this Bearer token is accepted (others → 401). */
   validApiKey = null,
   nowFn = () => Date.now()
 } = {}) {
@@ -37,7 +180,6 @@ export function createMockRunpod({
     const out = {};
     const m = q.match(/gpuTypeId\s*:\s*"([^"]+)"/);
     if (m) out.gpuTypeId = m[1];
-    const c = q.match(/costPerHr/); // n/a in input
     const name = q.match(/name\s*:\s*"([^"]+)"/);
     if (name) out.name = name[1];
     const img = q.match(/imageName\s*:\s*"([^"]+)"/);
@@ -66,6 +208,14 @@ export function createMockRunpod({
   }
 
   function handle(body) {
+    const schemaCheck = validateRunpodQuery(body.query || "");
+    if (!schemaCheck.ok) {
+      return {
+        status: 400,
+        body: { errors: [{ message: schemaCheck.message }] }
+      };
+    }
+
     const ops = detectOps(body.query);
     const data = {};
 
@@ -87,7 +237,6 @@ export function createMockRunpod({
       const cost = body.variables?.input?.__mockCostPerHr
         ?? (gpuTypeId.includes("H100") ? 2.99 : defaultCostPerHr);
       const id = "pod_" + crypto.randomBytes(6).toString("hex");
-      const env = body.variables?.input?.env || input.env || [];
       const pod = {
         id,
         name: input.name || body.variables?.input?.name || "benten-job",
@@ -95,7 +244,7 @@ export function createMockRunpod({
         costPerHr: cost,
         imageName: input.imageName || body.variables?.input?.imageName || "runpod/pytorch",
         machine: { gpuDisplayName: gpuTypeId },
-        env: Array.isArray(env) ? env : [],
+        env: envToStrings(body.variables?.input?.env || input.env || []),
         startedAtMs: nowFn(),
         baseUptime: 0,
         uptimeSeconds: 0,
@@ -123,17 +272,11 @@ export function createMockRunpod({
       if (pod) {
         pod.uptimeSeconds = uptimeOf(pod);
         pod.desiredStatus = "EXITED";
-        // Debit balance for runtime
         clientBalance = Math.max(0, clientBalance - (pod.uptimeSeconds / 3600) * pod.costPerHr);
         terminates += 1;
       }
-      if (field === "podTerminate") {
-        data.podTerminate = null;
-      } else {
-        data.podStop = pod
-          ? { id: pod.id, desiredStatus: "EXITED" }
-          : null;
-      }
+      if (field === "podTerminate") data.podTerminate = null;
+      else data.podStop = pod ? { id: pod.id, desiredStatus: "EXITED" } : null;
       return { status: 200, body: { data } };
     }
 
@@ -170,9 +313,10 @@ export function createMockRunpod({
             desiredStatus: pod.desiredStatus,
             costPerHr: pod.costPerHr,
             machine: pod.machine,
+            env: pod.env || [],
             runtime: {
               uptimeInSeconds: uptimeOf(pod),
-              ports: portsFor(pod)
+              ports: pod.ports
             }
           }
         : null;
@@ -190,10 +334,6 @@ export function createMockRunpod({
     return { status: 400, body: { errors: [{ message: `unhandled ops: ${ops.join(",")}` }] } };
   }
 
-  function portsFor(pod) {
-    return pod.ports;
-  }
-
   const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -208,7 +348,6 @@ export function createMockRunpod({
       res.writeHead(400, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ errors: [{ message: "invalid_json" }] }));
     }
-    // Auth check (Bearer)
     const auth = req.headers["authorization"] || "";
     if (!auth.toLowerCase().startsWith("bearer ")) {
       res.writeHead(401, { "Content-Type": "application/json" });
@@ -246,12 +385,10 @@ export function createMockRunpod({
     return pods.get(id);
   }
 
-  /** Simulate a pod disappearing outside Purser (watchdog / console kill). */
   function removePod(id) {
     pods.delete(id);
   }
 
-  /** Seed a running pod Purser never launched. */
   function seedPod(partial = {}) {
     const id = partial.id || ("pod_ext_" + crypto.randomBytes(4).toString("hex"));
     const pod = {
@@ -261,6 +398,7 @@ export function createMockRunpod({
       costPerHr: partial.costPerHr ?? defaultCostPerHr,
       imageName: partial.imageName || "runpod/pytorch",
       machine: partial.machine || { gpuDisplayName: "NVIDIA A100 80GB PCIe" },
+      env: envToStrings(partial.env || []),
       startedAtMs: nowFn(),
       baseUptime: partial.uptimeSeconds || 0,
       uptimeSeconds: partial.uptimeSeconds || 0,
@@ -281,6 +419,7 @@ export function createMockRunpod({
     removePod,
     seedPod,
     stats: () => ({ launches, terminates, queries, clientBalance, spendPerHr: spendPerHr() }),
-    unavailableGpuTypes
+    unavailableGpuTypes,
+    validateRunpodQuery
   };
 }
