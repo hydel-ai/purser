@@ -526,7 +526,7 @@ export function createRunpodProxy({
     await meterPod(store.getPod(pod.pod_id), key, userAgent);
   }
 
-  async function meterOnce({ runpodKey = heldApiKey || "test-key", userAgent = "purser-meter/0.4" } = {}) {
+  async function meterOnce({ runpodKey = heldApiKey || "test-key", userAgent = "purser-meter/0.5" } = {}) {
     for (const pod of store.listActivePods()) await meterPod(pod, runpodKey, userAgent);
   }
 
@@ -543,7 +543,7 @@ export function createRunpodProxy({
         await finalizeStop(pod, up.body);
         continue;
       }
-      await applyObservation(pod, remote, runpodKey, "purser-recover/0.4");
+      await applyObservation(pod, remote, runpodKey, "purser-recover/0.5");
     }
     return active.length;
   }
@@ -554,7 +554,7 @@ export function createRunpodProxy({
 
       if (req.method === "GET" && url.pathname === "/health") {
         return json(res, 200, {
-          status: "ok", service: "purser-runpod-proxy", version: "0.4",
+          status: "ok", service: "purser-runpod-proxy", version: "0.5.0",
           authorizer: authorizerUrl, active_pods: store.countActivePods(),
           hard_stop_action: hardStopAction, warn_runway_minutes: warnRunwayMinutes
         });
