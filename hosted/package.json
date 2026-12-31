@@ -1,0 +1,20 @@
+{
+  "name": "@hydel-ai/purser-hosted",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node server.mjs",
+    "start": "node server.mjs",
+    "build": "node -e \"console.log('purser-hosted: no transpile build; use node server.mjs')\"",
+    "start:next": "next start",
+    "dev:next": "next dev --port 8790",
+    "build:next": "next build"
+  },
+  "dependencies": {
+    "next": "^15.5.4",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "pg": "^8.23.1"
+  }
+}

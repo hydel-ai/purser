@@ -1,5 +1,9 @@
 node_modules/
+.next/
+out/
 research/
+hosted-data/
+.pglite/
 *.db
 *.db-wal
 *.db-shm
@@ -10,3 +14,4 @@ research/
 *.wal
 *.shm
 .DS_Store
+exported-receipts/

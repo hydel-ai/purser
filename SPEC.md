@@ -1,6 +1,6 @@
-# Purser — Specification v0.3
+# Purser — Specification v0.4
 
-**Status:** Draft Specification (v0.1, December 2026)  
+**Status:** Draft Specification (v0.4, December 2026)  
 **Name:** Purser (`purser`)  
 **License:** Apache-2.0
 
@@ -515,3 +515,37 @@ Additional optional profiles (`+Breakers`, `+Stablecoin`) MAY be advertised alon
 2. **Async / deferred-settlement pricing:** How should `estimated_max_minor` be bounded for asynchronous jobs (e.g., video generation or batch APIs) whose actual cost is known hours later?
 3. **Metered overage default:** Should `allow_metered_overage` default to `true` (record true spend, block next turn) or `false` (hard-reject commit)?
 4. **Dispute & refund receipts:** Should v0.2 standardize a `refund` / `dispute` receipt state for card and escrow rails?
+
+---
+
+## 15. RunPod GraphQL Adapter (Normative for `rail: "gpu"` clients)
+
+**(v0.4)** The reference RunPod proxy (`reference/runpod-proxy.mjs`) is a Purser **client** that sits in front of `https://api.runpod.io/graphql`. Agents opt in by changing their GraphQL endpoint URL and sending `X-Agent-Session` (plus optional `X-Agent-Id` / `X-Agent-Principal`).
+
+### 15.1 Authentication
+1. **Pass-through mode (default):** The caller's `Authorization: Bearer <runpod_api_key>` is forwarded upstream unchanged. Purser never logs or persists the key.
+2. **Held-key mode:** When the request has no `Authorization` header, the proxy MAY use `PURSER_RUNPOD_API_KEY` (or a per-operator secret). Held keys MUST come from environment/secrets only.
+
+### 15.2 Launch authorization (`podFindAndDeployOnDemand`, `podRentInterruptable`)
+1. Before calling RunPod, the proxy MUST `POST /v1/authorize` with `rail: "gpu"`, `payee: "api.runpod.io"`, and `estimated_max_minor` derived from a per-GPU-type price table (or configurable max $/hr) × configured max wall duration.
+2. Cost is not known until the mutation response's `costPerHr` returns. The proxy MUST true-up via `POST /v1/holds/{id}/extend` when actual `costPerHr` implies a higher grant. If true-up is refused, the proxy MUST terminate/stop the new pod and release the hold.
+3. If RunPod returns an error or null pod (e.g. GPU type unavailable), the proxy MUST `release` the hold so a client retry with a fallback GPU type can authorize independently at that type's price.
+4. The proxy MUST enforce `max_concurrent_pods` (default 1) per session/agent before authorize.
+
+### 15.3 Metering
+1. Spend MUST be computed as `ceil((uptimeInSeconds / 3600) * costPerHr * 10^scale)` minor units from `pod` / `myself` observations (Benten polls ~5s while waiting for SSH; the proxy also meters on a timer).
+2. Incremental spend MUST be recorded with `POST /v1/holds/{id}/checkpoint` (idempotent per uptime watermark).
+3. Hold leases MUST be extended periodically so long jobs (0.5–3h) do not expire mid-run.
+4. Tracked pods MUST be durable across proxy restarts; on recovery the proxy MUST re-query running pods and resume metering.
+
+### 15.4 Checkpoint signals & hard stop
+1. **Warn runway** is configured in **minutes** (default 10), not only as a dollar threshold. When estimated runway ≤ warn minutes, the proxy MUST emit a `warn` checkpoint signal (webhook and/or `GET /v1/runpod/status`).
+2. Soft-stop runway defaults to half the warn minutes (configurable). Soft-stop MUST emit a `soft_stop` signal so the agent can pull partial results (batch jobs have no mid-job resume; anything left on the volume after terminate is lost).
+3. At `hard_stop` (budget exhausted, runway ≤ 0, max wall time, or operator kill), the proxy MUST default to `podTerminate` (Benten never uses `podStop`). Implementations MAY offer `podStop` via config (`hard_stop_action: "stop"`).
+4. After hard stop / client terminate, the proxy MUST `commit` the hold with `settlement_ref: "runpod:{podId}"`.
+
+### 15.5 Balance-floor mode
+When `X-Agent-Balance-Cap-Usd` (or proxy config `balanceCapUsd`) is set, the first `myself { clientBalance }` observation MUST register `balance_floor_minor = clientBalance_minor - cap_minor` (e.g. cap $8 from $63.85 → floor $55.85). Subsequent metering MUST treat the floor as an additional stop constraint alongside the Purser session/agent budget.
+
+### 15.6 Pass-through
+Read-only queries (`myself`, `pod`, `gpuTypes`, etc.) and non-launch mutations the proxy does not special-case MUST be forwarded unchanged (aside from metering side effects on status responses).
