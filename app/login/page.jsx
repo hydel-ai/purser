@@ -11,10 +11,11 @@ export default function LoginPage() {
     fetch("/api/auth-mode")
       .then((r) => r.json())
       .then(setMode)
-      .catch(() => setMode({ mode: "local_dev" }));
+      .catch(() => setMode({ mode: "none", local_dev: false, oauth: false }));
   }, []);
 
-  const isDev = !mode || mode.mode === "local_dev";
+  const isDev = mode?.local_dev === true || mode?.mode === "local_dev";
+  const unconfigured = mode && mode.mode === "none" && !mode.github && !mode.google;
 
   return (
     <main className="wrap">
@@ -33,10 +34,19 @@ export default function LoginPage() {
 
       {isDev && (
         <div className="flash flash-warn">
-          <strong>Local dev mode.</strong> OAuth client IDs are not configured, so you can sign
-          in as a local developer without GitHub or Google.
+          <strong>Local dev mode</strong> (<span className="mono">PURSER_DEV_MODE=1</span>). Not
+          available on the published app.
         </div>
       )}
+
+      {unconfigured && (
+        <div className="flash flash-warn">
+          <strong>Sign-in not configured.</strong> Set GitHub and/or Google OAuth client credentials
+          for this deployment. Dev login is disabled in production.
+        </div>
+      )}
+
+      {!mode && <p className="muted">Checking sign-in options…</p>}
 
       <div className="cta-row" style={{ marginTop: "1.5rem" }}>
         {isDev && (

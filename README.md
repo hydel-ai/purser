@@ -10,11 +10,11 @@ It is **not** a payment rail, custody, or settlement system.
 
 ```bash
 npm install
-npm run start:hosted          # Next.js product on :3000 (local dev auth if OAuth unset)
+npm run start:hosted          # sets PURSER_DEV_MODE=1; Next.js on :3000
 npm run test:all              # schemas + conformance + RunPod mocks + product tests
 ```
 
-Open [http://localhost:3000/](http://localhost:3000/). Without OAuth secrets, the login page shows **Local dev mode** — continue as Dev User, create a project, copy the API key (shown once).
+Open [http://localhost:3000/](http://localhost:3000/). With `PURSER_DEV_MODE=1`, use **Continue as Dev User**, create a project, and copy the API key (shown once). Dev login is never enabled just because OAuth secrets are missing, and it is disabled in production / on the published app.
 
 | Path | Role |
 |---|---|
@@ -54,8 +54,22 @@ Sign-in uses **Auth.js** (GitHub / Google). Session secret is created at runtime
 | `AUTH_GITHUB_ID` / `AUTH_GITHUB_SECRET` | GitHub OAuth app |
 | `AUTH_GOOGLE_ID` / `AUTH_GOOGLE_SECRET` | Google OAuth client |
 | `AUTH_SECRET` | Optional override; otherwise auto-generated in DB |
+| `PURSER_DEV_MODE=1` | Local only — enables Continue as Dev User; ignored when `NODE_ENV=production` or `CURSOR_APP_ID` is set |
 
-Without OAuth secrets the app boots in clearly labeled **local dev mode** (`PURSER_DEV_AUTH` defaults on when OAuth is missing).
+If OAuth is missing in production, the login page shows **Sign-in not configured** (no anonymous bypass).
+
+## Deploy (OAuth callbacks)
+
+Proposed public app URL: `https://purser-3687.vercel.app` (rename on the publish card changes the host).
+
+Register these exact callback URLs in the OAuth apps:
+
+| Provider | Authorization callback URL |
+|---|---|
+| GitHub | `https://purser-3687.vercel.app/api/auth/callback/github` |
+| Google | `https://purser-3687.vercel.app/api/auth/callback/google` |
+
+GitHub: OAuth App → Authorization callback URL. Google: Cloud Console → Credentials → OAuth client → Authorized redirect URIs.
 
 ## Repo map
 
@@ -67,7 +81,7 @@ Without OAuth secrets the app boots in clearly labeled **local dev mode** (`PURS
 | `hosted/server.mjs` | Legacy one-process demo |
 | `conformance/` | Core conformance suite |
 | `testing/runpod/` | Mocked RunPod tests (no real pods / $) |
-| `testing/product/` | Key auth, tenant isolation, session gate |
+| `testing/product/` | Key auth, tenant isolation, session gate, dev-mode gate |
 | `ROADMAP.md` | Next / deferred |
 
 Apache-2.0. Unrelated to the npm package `purser` (Colony wallet). Env vars use `PURSER_*` (legacy `AMF_*` fallback for one version).

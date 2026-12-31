@@ -134,12 +134,69 @@ async function testDashboardSessionRequired() {
   console.log("  ok");
 }
 
+async function testDevModeNeverImplicit() {
+  console.log("• dev login only with PURSER_DEV_MODE=1 (never just missing OAuth)");
+  const { isDevAuthMode, authModeLabel } = await import("../../lib/secrets.mjs");
+
+  const prev = {
+    PURSER_DEV_MODE: process.env.PURSER_DEV_MODE,
+    PURSER_DEV_AUTH: process.env.PURSER_DEV_AUTH,
+    CURSOR_APP_ID: process.env.CURSOR_APP_ID,
+    NODE_ENV: process.env.NODE_ENV,
+    AUTH_GITHUB_ID: process.env.AUTH_GITHUB_ID,
+    AUTH_GITHUB_SECRET: process.env.AUTH_GITHUB_SECRET,
+    AUTH_GOOGLE_ID: process.env.AUTH_GOOGLE_ID,
+    AUTH_GOOGLE_SECRET: process.env.AUTH_GOOGLE_SECRET
+  };
+
+  function restore() {
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+
+  try {
+    // Missing OAuth alone must not enable dev login.
+    delete process.env.PURSER_DEV_MODE;
+    delete process.env.PURSER_DEV_AUTH;
+    delete process.env.CURSOR_APP_ID;
+    delete process.env.AUTH_GITHUB_ID;
+    delete process.env.AUTH_GITHUB_SECRET;
+    delete process.env.AUTH_GOOGLE_ID;
+    delete process.env.AUTH_GOOGLE_SECRET;
+    process.env.NODE_ENV = "development";
+    assert.equal(isDevAuthMode(), false);
+    assert.equal(authModeLabel(), "none");
+
+    // Explicit flag enables local-only.
+    process.env.PURSER_DEV_MODE = "1";
+    assert.equal(isDevAuthMode(), true);
+    assert.equal(authModeLabel(), "local_dev");
+
+    // Production never allows it, even with the flag.
+    process.env.NODE_ENV = "production";
+    assert.equal(isDevAuthMode(), false);
+    assert.equal(authModeLabel(), "none");
+
+    // Published Cursor app never allows it.
+    process.env.NODE_ENV = "development";
+    process.env.CURSOR_APP_ID = "app_published_test";
+    process.env.PURSER_DEV_MODE = "1";
+    assert.equal(isDevAuthMode(), false);
+  } finally {
+    restore();
+  }
+  console.log("  ok");
+}
+
 async function main() {
   console.log("product tests");
   try {
     await testKeyAuth();
     await testTenantIsolation();
     await testDashboardSessionRequired();
+    await testDevModeNeverImplicit();
     console.log("all product tests passed");
   } finally {
     await import("../../lib/stacks.mjs");

@@ -9,9 +9,11 @@ export default function HomePage() {
     <main className="wrap">
       <p className="muted" style={{ marginBottom: "2.5rem" }}>
         {mode === "local_dev" ? (
-          <span className="badge badge-dev">Local dev mode — OAuth secrets not configured</span>
-        ) : (
+          <span className="badge badge-dev">Local dev mode — PURSER_DEV_MODE=1</span>
+        ) : mode === "oauth" ? (
           <span className="badge badge-ok">Sign in with GitHub or Google</span>
+        ) : (
+          <span className="badge badge-warn">Sign-in not configured</span>
         )}
       </p>
       <h1 className="brand">Purser</h1>
