@@ -154,15 +154,20 @@ async function refresh() {
   const data = await res.json();
 
   const scope = data.budget?.scopes?.session;
+  const enf = data.enforcement;
+  const degradedBanner = enf?.enforcement_degraded
+    ? `<span class="sample-banner">enforcement degraded — missing API key for ${esc((enf.pods_missing_api_key || []).join(", ") || "pod(s)")}; set PURSER_RUNPOD_API_KEY or re-auth via myself/status</span>`
+    : "";
   if (scope) {
     $("budgetHeadline").innerHTML =
       `${usd(scope.remaining_minor)} remaining` +
-      (data.sample_data ? `<span class="sample-banner">sample data</span>` : "");
+      (data.sample_data ? `<span class="sample-banner">sample data</span>` : "") +
+      degradedBanner;
     $("budgetSub").textContent =
       `Session limit ${usd(scope.limit_minor)} · held ${usd(scope.held_minor)} · committed ${usd(scope.committed_minor)}` +
       (data.budget.budget_state ? ` · state ${data.budget.budget_state}` : "");
   } else {
-    $("budgetHeadline").textContent = "No session selected";
+    $("budgetHeadline").innerHTML = "No session selected" + degradedBanner;
     $("budgetSub").textContent = "Enter a session id to inspect live budget, or leave blank for sample/demo rows.";
   }
 

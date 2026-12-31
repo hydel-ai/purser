@@ -757,6 +757,307 @@ await test("early checkpoint does not false-trigger budget_low with most budget 
   }
 });
 
+await test("parallel launches: at most one succeeds with maxConcurrentPods=1", async () => {
+  const ctx = await setup({
+    sessionBudgetMinor: 50_000_000,
+    proxyOpts: { maxConcurrentPods: 1, maxDurationSeconds: 3600 }
+  });
+  try {
+    const outs = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+          idem: `race_${i}`, session: "sess_race", principal: "user_race"
+        })
+      )
+    );
+    const allowed = outs.filter((o) => o.headers.get("x-agent-decision") === "allowed");
+    assert.equal(allowed.length, 1, `expected exactly 1 launch, got ${allowed.length}`);
+    assert.equal(ctx.mock.stats().launches, 1);
+    assert.equal(ctx.proxy.store.countActivePods({ principalId: "user_race" }), 1);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+await test("restart: degraded status, refuse launch until key rehydrated via status", async () => {
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    mockOpts: { validApiKey: "test-runpod-key" }
+  });
+  try {
+    const launch = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "restart_1", principal: "user_restart" }
+    );
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    ctx.proxy.clearPassThroughKeys(); // simulate process restart
+    await ctx.proxy.recover(""); // no held key
+    const enf = ctx.proxy.enforcementStatus();
+    assert.equal(enf.enforcement_degraded, true);
+    assert.ok(enf.pods_missing_api_key.includes(podId));
+
+    const status = await fetch(`${ctx.proxyUrl}/v1/runpod/status?session_id=sess_benten_1`);
+    const st = await status.json();
+    assert.equal(st.enforcement_degraded, true);
+
+    const blocked = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "restart_block", session: "sess_restart_2", principal: "user_restart" }
+    );
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.headers.get("x-agent-refusal-code"), "enforcement_degraded");
+
+    // Rehydrate via status with Bearer (not a launch)
+    await fetch(`${ctx.proxyUrl}/v1/runpod/status?session_id=sess_benten_1`, {
+      headers: { Authorization: "Bearer test-runpod-key" }
+    });
+    assert.equal(ctx.proxy.enforcementStatus().enforcement_degraded, false);
+
+    // Old pod can now be stopped; new launch for same principal after terminate
+    await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podId), "test-runpod-key", "test", "cleanup");
+    const ok = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "restart_ok", session: "sess_restart_3", principal: "user_restart" }
+    );
+    assert.equal(ok.headers.get("x-agent-decision"), "allowed");
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+await test("reconcile failure refuses launch and does not release holds", async () => {
+  const ctx = await setup({ sessionBudgetMinor: 20_000_000 });
+  try {
+    const launch = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "recon_fail_1" }
+    );
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    assert.equal(ctx.proxy.store.getPod(podId).hard_stopped, false);
+
+    const realFetch = globalThis.fetch;
+    // Break only the myself reconcile shape by closing mock briefly via fetch wrapper on proxy — use upstream kill:
+    await ctx.mock.close();
+    const blocked = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "recon_fail_2", session: "sess_recon_fail" }
+    );
+    assert.equal(blocked.status, 503);
+    assert.equal(blocked.headers.get("x-agent-refusal-code"), "reconcile_unavailable");
+    // Original tracking must remain (never released on reconcile error)
+    assert.equal(ctx.proxy.store.getPod(podId).hard_stopped, false);
+    void realFetch;
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+await test("over-hourly terminate failure keeps pod tracked with hard_stop_failed retry", async () => {
+  let now = Date.now();
+  const auth = createAuthorizer({
+    policy: policyFixture({ defaults: { per_session_minor: 50_000_000 } }),
+    dbPath: ":memory:"
+  });
+  const { server: authServer, address: authAddr } = await auth.startServer(0, "127.0.0.1");
+  const mock = createMockRunpod({ defaultCostPerHr: 5.0 });
+  const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+  let rejectTerminate = true;
+  const fetchImpl = async (url, opts) => {
+    if (String(url).includes("/graphql") && opts?.body && rejectTerminate) {
+      const body = JSON.parse(opts.body);
+      if (/podTerminate|podStop/.test(body.query || "")) {
+        return new Response(JSON.stringify({ errors: [{ message: "unauthorized" }] }), {
+          status: 401, headers: { "Content-Type": "application/json" }
+        });
+      }
+    }
+    return globalThis.fetch(url, opts);
+  };
+  const storePath = path.join(os.tmpdir(), `purser-overprice-${Date.now()}.sqlite`);
+  const proxy = createRunpodProxy({
+    authorizerUrl: `http://127.0.0.1:${authAddr.port}`,
+    upstreamUrl: `http://127.0.0.1:${mockAddr.port}/graphql`,
+    storePath,
+    operatorToken: auth.operatorToken,
+    autoMeter: false,
+    maxHourlyRateUsd: 3.0,
+    maxCostPerHrUsd: 2.09,
+    maxDurationSeconds: 3600,
+    fetchImpl,
+    nowFn: () => now
+  });
+  const { address } = await proxy.start(0, "127.0.0.1");
+  const proxyUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const out = await gql(proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, { idem: "overprice_fail" });
+    assert.equal(out.status, 403);
+    assert.equal(out.headers.get("x-agent-refusal-code"), "over_hourly_rate");
+    assert.equal(out.headers.get("x-purser-launch"), "hourly_rate_exceeded_stop_pending");
+    const podId = out.headers.get("x-purser-pod-id");
+    assert.ok(podId);
+    assert.equal(proxy.store.getPod(podId).hard_stopped, false);
+    assert.ok(proxy.pendingStops.has(podId));
+    assert.ok(proxy.store.listSignals({ sessionId: "sess_benten_1" }).some((s) => s.kind === "hard_stop_failed"));
+
+    rejectTerminate = false;
+    now += 60_000;
+    await proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    assert.equal(proxy.store.getPod(podId).hard_stopped, true);
+  } finally {
+    await proxy.close();
+    await mock.close();
+    await new Promise((r) => authServer.close(r));
+    auth.close();
+    try { fs.unlinkSync(storePath); } catch {}
+  }
+});
+
+await test("balance floor is set at launch from myself clientBalance", async () => {
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    proxyOpts: { balanceCapUsd: 8 },
+    mockOpts: { initialBalanceUsd: 63.85 }
+  });
+  try {
+    const launch = await gql(
+      ctx.proxyUrl,
+      { query: LAUNCH_QUERY, variables: launchVars() },
+      { idem: "floor_at_launch" }
+    );
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    const tracked = ctx.proxy.store.getPod(podId);
+    // Floor set without a separate client poll
+    assert.equal(tracked.balance_floor_minor, Math.ceil(55.85 * 1_000_000));
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+await test("hosted service uses ephemeral port (port 0 not coerced to 8790)", async () => {
+  const { createHostedService } = await import("../../hosted/server.mjs");
+  const mock = createMockRunpod({ validApiKey: "test-runpod-key" });
+  const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+  const dataDir = path.join(os.tmpdir(), `purser-hosted-port-${Date.now()}`);
+  fs.mkdirSync(dataDir, { recursive: true });
+  const svc = await createHostedService({
+    port: 0,
+    policyPath: path.join(root, "examples/policy-default.json"),
+    dataDir,
+    autoMeter: false,
+    runpodUpstream: `http://127.0.0.1:${mockAddr.port}/graphql`,
+    runpodProxyOpts: { autoMeter: false, storePath: path.join(dataDir, "pods.sqlite") },
+    mockOpenai: true,
+    operatorToken: "op_test_hosted"
+  });
+  try {
+    assert.notEqual(svc.port, 0);
+    assert.notEqual(svc.port, 8790); // must not fall back when 0 was requested
+    const res = await fetch(`http://127.0.0.1:${svc.port}/health`);
+    assert.equal(res.status, 200);
+  } finally {
+    await svc.close();
+    await mock.close();
+    try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+await test("hosted e2e: launch → meter → warn → terminate; external kill releases hold", async () => {
+  const { createHostedService } = await import("../../hosted/server.mjs");
+  const mock = createMockRunpod({ validApiKey: "test-runpod-key", defaultCostPerHr: 2.09 });
+  const { address: mockAddr } = await mock.start(0, "127.0.0.1");
+  const dataDir = path.join(os.tmpdir(), `purser-hosted-e2e-${Date.now()}`);
+  fs.mkdirSync(dataDir, { recursive: true });
+  const policy = policyFixture({
+    defaults: {
+      per_session_minor: 3_000_000,
+      shutdown_reserve_minor: 200_000,
+      low_budget_threshold_pct: 15,
+      low_runway_seconds: 600
+    }
+  });
+  const svc = await createHostedService({
+    port: 0,
+    policy,
+    dataDir,
+    autoMeter: false,
+    runpodUpstream: `http://127.0.0.1:${mockAddr.port}/graphql`,
+    runpodProxyOpts: {
+      autoMeter: false,
+      storePath: path.join(dataDir, "pods.sqlite"),
+      warnRunwayMinutes: 10,
+      softStopRunwayMinutes: 5,
+      maxDurationSeconds: 3600,
+      maxConcurrentPods: 1
+    },
+    mockOpenai: true,
+    operatorToken: "op_e2e"
+  });
+  const base = `http://127.0.0.1:${svc.port}`;
+  try {
+    const launch = await fetch(`${base}/runpod/graphql`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer test-runpod-key",
+        "X-Agent-Session": "sess_e2e",
+        "X-Agent-Id": "benten",
+        "X-Agent-Principal": "user_e2e"
+      },
+      body: JSON.stringify({ query: LAUNCH_QUERY, variables: launchVars() })
+    });
+    const lj = await launch.json();
+    assert.equal(launch.headers.get("x-agent-decision"), "allowed", JSON.stringify(lj));
+    const podId = lj.data.podFindAndDeployOnDemand.id;
+
+    mock.setUptime(podId, 55 * 60);
+    await fetch(`${base}/runpod/graphql`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer test-runpod-key",
+        "X-Agent-Session": "sess_e2e"
+      },
+      body: JSON.stringify({
+        query: `query($id: String!) { pod(input: { podId: $id }) { id runtime { uptimeInSeconds } } }`,
+        variables: { id: podId }
+      })
+    });
+    await svc.runpod.meterOnce({ runpodKey: "test-runpod-key" });
+
+    mock.setUptime(podId, 3600);
+    await svc.runpod.meterOnce({ runpodKey: "test-runpod-key" });
+    assert.equal(svc.runpod.store.getPod(podId).hard_stopped, true);
+    assert.equal(mock.getPod(podId).desiredStatus, "EXITED");
+
+    // External kill releases hold
+    const launch2 = await fetch(`${base}/runpod/graphql`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer test-runpod-key",
+        "X-Agent-Session": "sess_e2e2",
+        "X-Agent-Id": "benten",
+        "X-Agent-Principal": "user_e2e2"
+      },
+      body: JSON.stringify({ query: LAUNCH_QUERY, variables: launchVars() })
+    });
+    const lj2 = await launch2.json();
+    const pod2 = lj2.data.podFindAndDeployOnDemand.id;
+    mock.removePod(pod2);
+    await svc.runpod.meterOnce({ runpodKey: "test-runpod-key" });
+    assert.equal(svc.runpod.store.getPod(pod2).hard_stopped, true);
+  } finally {
+    await svc.close();
+    await mock.close();
+    try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log(`\nRunPod adapter: ${results.length - failed.length}/${results.length} passed`);
 if (failed.length) process.exit(1);

@@ -92,6 +92,11 @@ function readBody(req) {
   });
 }
 
+function finiteNum(v) {
+  const n = typeof v === "number" ? v : Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
 function identityFrom(req) {
   return {
     sessionId: req.headers["x-agent-session"] || req.headers["x-bf-session-id"] || "",
@@ -99,12 +104,17 @@ function identityFrom(req) {
     principalId: req.headers["x-agent-principal"] || "default-principal",
     purpose: req.headers["x-agent-purpose"] || "work",
     idemKey: req.headers["idempotency-key"] || req.headers["x-agent-intent"] || "",
-    maxDurationHeader: req.headers["x-agent-max-duration-seconds"]
-      ? Number(req.headers["x-agent-max-duration-seconds"]) : null,
-    estimatedMaxHeader: req.headers["x-agent-estimated-max-minor"]
-      ? Number(req.headers["x-agent-estimated-max-minor"]) : null,
-    balanceCapHeader: req.headers["x-agent-balance-cap-usd"]
-      ? Number(req.headers["x-agent-balance-cap-usd"]) : null
+    maxDurationHeader: finiteNum(req.headers["x-agent-max-duration-seconds"]),
+    estimatedMaxHeader: finiteNum(req.headers["x-agent-estimated-max-minor"]),
+    balanceCapHeader: finiteNum(req.headers["x-agent-balance-cap-usd"])
+  };
+}
+
+function refuse(status, code, message, extra = {}) {
+  return {
+    status,
+    body: { errors: [{ message, extensions: { code, ...extra } }] },
+    headers: { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": code }
   };
 }
 
@@ -133,10 +143,14 @@ export function createRunpodProxy({
   operatorToken = resolveOperatorToken(operatorToken);
   const store = createRunpodStore({ dbPath: storePath });
   const softMinutes = softStopRunwayMinutes ?? Math.max(1, Math.floor(warnRunwayMinutes / 2));
-  const hourlyCeiling = typeof maxHourlyRateUsd === "number" && maxHourlyRateUsd > 0 ? maxHourlyRateUsd : null;
+  const hourlyCeiling = finiteNum(maxHourlyRateUsd) > 0 ? maxHourlyRateUsd : null;
   let meterTimer = null;
-  /** Pass-through RunPod keys kept in memory only for pods this process launched. Never persisted. */
+  /** Pass-through RunPod keys in memory only (never disk/DB/logs). Cleared on process restart. */
   const podApiKeys = new Map();
+  /** Failed hard-stops awaiting backoff retry: podId → { reason, attempts, nextAtMs } */
+  const pendingStops = new Map();
+  /** Serialize launches so reconcile→authorize cannot race under parallel clients. */
+  let launchChain = Promise.resolve();
 
   const resolveKey = (req) => {
     const auth = req.headers["authorization"] || "";
@@ -153,10 +167,60 @@ export function createRunpodProxy({
 
   function forgetPodKey(podId) {
     podApiKeys.delete(podId);
+    pendingStops.delete(podId);
+  }
+
+  /** After restart, a Bearer key rehydrates enforcement for all still-active pods. */
+  function adoptKey(key) {
+    if (!key) return;
+    for (const pod of store.listActivePods()) rememberPodKey(pod.pod_id, key);
+  }
+
+  function podsMissingKeys() {
+    if (heldApiKey) return [];
+    return store.listActivePods().filter((p) => !podApiKeys.has(p.pod_id)).map((p) => p.pod_id);
+  }
+
+  function enforcementStatus() {
+    const missing = podsMissingKeys();
+    return {
+      enforcement_degraded: missing.length > 0,
+      pods_missing_api_key: missing,
+      held_key_configured: Boolean(heldApiKey),
+      pending_hard_stops: [...pendingStops.entries()].map(([pod_id, s]) => ({
+        pod_id, reason: s.reason, attempts: s.attempts, next_at_ms: s.nextAtMs
+      }))
+    };
+  }
+
+  async function flagMissingKeys() {
+    for (const pod of store.listActivePods()) {
+      if (keyForPod(pod.pod_id)) continue;
+      const already = store.listSignals({ sessionId: pod.session_id })
+        .some((s) => s.kind === "enforcement_degraded" && s.pod_id === pod.pod_id && !s.acked);
+      if (already) continue;
+      await emitSignal(pod, "enforcement_degraded", pod.budget_state || "warn", null, {
+        message: "Pass-through RunPod key lost (process restart). Set PURSER_RUNPOD_API_KEY or send Bearer on myself/status before new launches.",
+        held_key_configured: Boolean(heldApiKey)
+      });
+    }
+  }
+
+  function scheduleStopRetry(podId, reason) {
+    const prev = pendingStops.get(podId) || { attempts: 0 };
+    const attempts = prev.attempts + 1;
+    const delayMs = Math.min(60_000, 2_000 * (2 ** Math.min(attempts - 1, 5)));
+    pendingStops.set(podId, { reason, attempts, nextAtMs: nowFn() + delayMs });
   }
 
   function upstreamOk(up) {
-    return up && up.status < 400 && !(up.body?.errors?.length);
+    return Boolean(up && up.status < 400 && !(up.body?.errors?.length));
+  }
+
+  function withLaunchLock(fn) {
+    const run = launchChain.then(fn, fn);
+    launchChain = run.then(() => {}, () => {});
+    return run;
   }
 
   async function authz(path, { method = "GET", body, headers = {} } = {}) {
@@ -213,12 +277,17 @@ export function createRunpodProxy({
   }
 
   async function hardStopPod(pod, key, userAgent, reason) {
-    if (pod.hard_stopped) return { ok: false, reason: "already_stopped" };
+    if (pod.hard_stopped) {
+      pendingStops.delete(pod.pod_id);
+      return { ok: false, reason: "already_stopped" };
+    }
     const action = pod.hard_stop_action || hardStopAction;
     const stopKey = key || keyForPod(pod.pod_id);
     if (!stopKey) {
+      scheduleStopRetry(pod.pod_id, reason);
       await emitSignal(pod, "hard_stop_failed", pod.budget_state || "hard_stop", 0, {
-        reason, error: "missing_runpod_api_key", action
+        reason, error: "missing_runpod_api_key", action,
+        attempts: pendingStops.get(pod.pod_id)?.attempts
       });
       return { ok: false, reason: "missing_runpod_api_key" };
     }
@@ -226,8 +295,11 @@ export function createRunpodProxy({
       ? await stopPod(stopKey, pod.pod_id, userAgent)
       : await terminatePod(stopKey, pod.pod_id, userAgent);
     if (!upstreamOk(up)) {
+      scheduleStopRetry(pod.pod_id, reason);
       await emitSignal(pod, "hard_stop_failed", pod.budget_state || "hard_stop", 0, {
-        reason, action, status: up.status, errors: up.body?.errors || []
+        reason, action, status: up.status, errors: up.body?.errors || [],
+        attempts: pendingStops.get(pod.pod_id)?.attempts,
+        next_at_ms: pendingStops.get(pod.pod_id)?.nextAtMs
       });
       return { ok: false, reason: "upstream_rejected", status: up.status };
     }
@@ -273,15 +345,20 @@ export function createRunpodProxy({
     }, userAgent);
   }
 
-  /** Sync tracked holds with RunPod's real pod list. Returns running remote ids. */
+  /** Sync tracked holds with RunPod's real pod list. On upstream failure sets `ok: false` (never releases holds). */
   async function reconcile(key, userAgent = "purser-reconcile/0.5") {
-    if (!key) return { runningIds: new Set(), clientBalance: null };
-    const up = await fetchMyselfPods(key, userAgent);
-    if (!upstreamOk(up) && !up.body?.data?.myself) {
-      return { runningIds: new Set(), clientBalance: null, error: up };
+    if (!key) return { ok: false, error: "missing_key", runningIds: new Set(), clientBalance: null };
+    let up;
+    try {
+      up = await fetchMyselfPods(key, userAgent);
+    } catch {
+      return { ok: false, error: "upstream_unavailable", runningIds: new Set(), clientBalance: null };
     }
     const myself = up.body?.data?.myself;
-    const remote = myself?.pods || [];
+    if (!myself) {
+      return { ok: false, error: "upstream_unavailable", runningIds: new Set(), clientBalance: null, up };
+    }
+    const remote = myself.pods || [];
     const runningIds = new Set(
       remote.filter((p) => p && p.desiredStatus !== "EXITED").map((p) => p.id)
     );
@@ -289,12 +366,26 @@ export function createRunpodProxy({
       if (!runningIds.has(pod.pod_id)) await finalizeStop(pod, up.body);
     }
     return {
+      ok: true,
       runningIds,
-      clientBalance: typeof myself?.clientBalance === "number" ? myself.clientBalance : null,
-      currentSpendPerHr: typeof myself?.currentSpendPerHr === "number" ? myself.currentSpendPerHr : 0,
+      clientBalance: typeof myself.clientBalance === "number" ? myself.clientBalance : null,
+      currentSpendPerHr: typeof myself.currentSpendPerHr === "number" ? myself.currentSpendPerHr : 0,
       remote,
       up
     };
+  }
+
+  async function retryPendingStops(userAgent) {
+    const now = nowFn();
+    for (const [podId, st] of [...pendingStops.entries()]) {
+      if (now < st.nextAtMs) continue;
+      const pod = store.getPod(podId);
+      if (!pod || pod.hard_stopped) {
+        pendingStops.delete(podId);
+        continue;
+      }
+      await hardStopPod(pod, keyForPod(podId), userAgent, st.reason);
+    }
   }
 
   function findPod(body, podId) {
@@ -307,58 +398,57 @@ export function createRunpodProxy({
   }
 
   async function handleLaunch(req, gqlBody, id) {
-    if (!id.sessionId) {
-      return {
-        status: 400,
-        body: { errors: [{ message: "X-Agent-Session required", extensions: { code: "session_required" } }] },
-        headers: { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": "session_required" }
-      };
-    }
+    return withLaunchLock(() => handleLaunchLocked(req, gqlBody, id));
+  }
+
+  async function handleLaunchLocked(req, gqlBody, id) {
+    if (!id.sessionId) return refuse(400, "session_required", "X-Agent-Session required");
 
     const key = resolveKey(req);
     if (!key) {
-      return {
-        status: 401,
-        body: { errors: [{ message: "RunPod API key required (Authorization: Bearer) or PURSER_RUNPOD_API_KEY", extensions: { code: "missing_runpod_api_key" } }] },
-        headers: { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": "missing_runpod_api_key" }
-      };
+      return refuse(401, "missing_runpod_api_key",
+        "RunPod API key required (Authorization: Bearer) or PURSER_RUNPOD_API_KEY");
     }
 
-    // Reconcile before authorize so external pods count and vanished pods free holds.
+    // After restart, refuse launches for a principal until a non-launch request rehydrates keys.
+    const unkeyedForPrincipal = store.listActivePods({ principalId: id.principalId })
+      .filter((p) => !keyForPod(p.pod_id));
+    if (unkeyedForPrincipal.length) {
+      return refuse(403, "enforcement_degraded",
+        "Pass-through API key missing after restart for tracked pod(s); call myself/status with Bearer to rehydrate, or set PURSER_RUNPOD_API_KEY",
+        { pods_missing_api_key: unkeyedForPrincipal.map((p) => p.pod_id) });
+    }
+
     const rec = await reconcile(key, req.headers["user-agent"]);
+    if (!rec.ok) {
+      return refuse(503, "reconcile_unavailable",
+        "RunPod pod list unavailable; refusing launch (fail closed)", { detail: rec.error });
+    }
+
     const trackedForPrincipal = store.countActivePods({ principalId: id.principalId });
-    const runningRemote = rec.runningIds?.size || 0;
+    const runningRemote = rec.runningIds.size;
     if (trackedForPrincipal >= maxConcurrentPods || runningRemote >= maxConcurrentPods) {
-      return {
-        status: 403,
-        body: { errors: [{ message: `Max concurrent pods (${maxConcurrentPods}) reached`, extensions: { code: "over_per_session" } }] },
-        headers: { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": "over_per_session" }
-      };
+      return refuse(403, "over_per_session", `Max concurrent pods (${maxConcurrentPods}) reached`);
     }
 
     const input = extractLaunchInput(gqlBody);
     const gpuTypeId = input.gpuTypeId || "default";
     const gpuCount = input.gpuCount || 1;
-    // Client may only shorten wall time — never raise policy max.
+    // Client may only shorten wall time — never raise policy max. Non-finite headers ignored.
     const duration = id.maxDurationHeader > 0
       ? Math.min(id.maxDurationHeader, maxDurationSeconds)
       : maxDurationSeconds;
     const estimatedHourly = estimateHourlyUsd(gpuTypeId, priceTable, maxCostPerHrUsd) * gpuCount;
     if (hourlyCeiling != null && estimatedHourly > hourlyCeiling) {
-      return {
-        status: 403,
-        body: { errors: [{ message: `Estimated $${estimatedHourly}/hr exceeds maxHourlyRateUsd $${hourlyCeiling}`, extensions: { code: "over_hourly_rate" } }] },
-        headers: { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": "over_hourly_rate" }
-      };
+      return refuse(403, "over_hourly_rate",
+        `Estimated $${estimatedHourly}/hr exceeds maxHourlyRateUsd $${hourlyCeiling}`);
     }
-    // estimatedMaxHeader may only lower the grant estimate, not inflate past policy.
     const policyEstimate = estimateGrantMinor({
       gpuTypeId, gpuCount, maxDurationSeconds: duration, priceTable, maxCostPerHrUsd
     });
     const estimated = id.estimatedMaxHeader > 0
       ? Math.min(id.estimatedMaxHeader, policyEstimate)
       : policyEstimate;
-    // Fresh authorize key per attempt — client Idempotency-Key must not re-fire paid launches.
     const idemKey = `runpod_launch_${crypto.randomBytes(10).toString("hex")}`;
 
     let auth;
@@ -382,11 +472,7 @@ export function createRunpodProxy({
         }
       });
     } catch {
-      return {
-        status: 503,
-        body: { errors: [{ message: "Authorizer unreachable", extensions: { code: "ledger_unavailable" } }] },
-        headers: { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": "ledger_unavailable" }
-      };
+      return refuse(503, "ledger_unavailable", "Authorizer unreachable");
     }
 
     if (!auth.res.ok) {
@@ -401,11 +487,15 @@ export function createRunpodProxy({
       };
     }
     if (auth.res.headers.get("x-idempotent-replay") === "true") {
-      return {
-        status: 409,
-        body: { errors: [{ message: "Duplicate launch authorize; refusing to re-call RunPod", extensions: { code: "idempotent_replay" } }] },
-        headers: { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": "idempotent_replay" }
-      };
+      return refuse(409, "idempotent_replay", "Duplicate launch authorize; refusing to re-call RunPod");
+    }
+
+    // Re-check concurrency under the lock after authorize (parallel clients + remote churn).
+    if (store.countActivePods({ principalId: id.principalId }) >= maxConcurrentPods) {
+      await authz(`/v1/holds/${auth.json.hold_id}/release`, {
+        method: "POST", body: { reason: "over_per_session_race", hold_token: auth.json.hold_token }
+      });
+      return refuse(403, "over_per_session", `Max concurrent pods (${maxConcurrentPods}) reached`);
     }
 
     const holdId = auth.json.hold_id;
@@ -425,13 +515,55 @@ export function createRunpodProxy({
     }
 
     const actualHourly = Number(podData.costPerHr) > 0 ? Number(podData.costPerHr) : estimatedHourly;
+    // Client may tighten a balance cap, never raise above policy. Non-finite headers ignored.
+    const headerCap = id.balanceCapHeader > 0 ? id.balanceCapHeader : null;
+    const balCap = balanceCapUsd != null && headerCap != null
+      ? Math.min(balanceCapUsd, headerCap)
+      : (balanceCapUsd ?? headerCap);
+    // Initialize balance floor at launch from reconcile's myself.clientBalance (no client poll needed).
+    const balanceFloor = (typeof balCap === "number" && balCap > 0 && typeof rec.clientBalance === "number")
+      ? Math.max(0, usdToMinor(rec.clientBalance) - usdToMinor(balCap))
+      : null;
+
+    const trackPod = (grantedMinor, budgetState = auth.json.budget_state || "normal") => {
+      store.upsertPod({
+        pod_id: podData.id,
+        hold_id: holdId,
+        hold_token: holdToken,
+        session_id: id.sessionId,
+        agent_id: id.agentId,
+        principal_id: id.principalId,
+        cost_per_hr: actualHourly,
+        estimated_cost_per_hr: estimatedHourly,
+        granted_minor: grantedMinor,
+        max_duration_seconds: duration,
+        started_at_ms: nowFn(),
+        desired_status: podData.desiredStatus || "RUNNING",
+        gpu_type_id: gpuTypeId,
+        hard_stop_action: hardStopAction,
+        budget_state: budgetState,
+        balance_floor_minor: balanceFloor,
+        metadata: { balance_cap_usd: balCap, cloud_type: input.cloudType, image_name: podData.imageName || input.imageName }
+      });
+      rememberPodKey(podData.id, key);
+    };
+
     if (hourlyCeiling != null && actualHourly * gpuCount > hourlyCeiling) {
-      await terminatePod(key, podData.id, req.headers["user-agent"]);
-      await authz(`/v1/holds/${holdId}/release`, { method: "POST", body: { reason: "over_hourly_rate", hold_token: holdToken } });
+      // Always track first — if terminate fails the pod must stay enforceable with retries.
+      trackPod(auth.json.granted_minor, "hard_stop");
+      const stop = await hardStopPod(store.getPod(podData.id), key, req.headers["user-agent"], "over_hourly_rate");
       return {
         status: 403,
-        body: { errors: [{ message: `costPerHr $${actualHourly}/hr exceeds maxHourlyRateUsd $${hourlyCeiling}`, extensions: { code: "over_hourly_rate" } }], data: { [field]: null } },
-        headers: { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": "over_hourly_rate", "X-Purser-Launch": "hourly_rate_exceeded" }
+        body: {
+          errors: [{ message: `costPerHr $${actualHourly}/hr exceeds maxHourlyRateUsd $${hourlyCeiling}`, extensions: { code: "over_hourly_rate" } }],
+          data: { [field]: null }
+        },
+        headers: {
+          "X-Agent-Decision": "refused",
+          "X-Agent-Refusal-Code": "over_hourly_rate",
+          "X-Purser-Launch": stop.ok ? "hourly_rate_exceeded" : "hourly_rate_exceeded_stop_pending",
+          "X-Purser-Pod-Id": podData.id
+        }
       };
     }
     const trueUp = usdToMinor(actualHourly * (duration / 3600));
@@ -442,40 +574,22 @@ export function createRunpodProxy({
         body: { additional_ttl_seconds: 60, additional_minor: trueUp - granted, hold_token: holdToken }
       });
       if (!ext.res.ok) {
-        await terminatePod(key, podData.id, req.headers["user-agent"]);
-        await authz(`/v1/holds/${holdId}/release`, { method: "POST", body: { reason: "true_up_refused", hold_token: holdToken } });
+        trackPod(granted, "hard_stop");
+        const stop = await hardStopPod(store.getPod(podData.id), key, req.headers["user-agent"], "true_up_refused");
         return {
           status: 403,
           body: { errors: [{ message: `costPerHr $${actualHourly}/hr exceeds grant; pod terminated`, extensions: { code: ext.json.code } }], data: { [field]: null } },
-          headers: { "X-Agent-Decision": "refused", "X-Purser-Launch": "true_up_failed" }
+          headers: {
+            "X-Agent-Decision": "refused",
+            "X-Purser-Launch": stop.ok ? "true_up_failed" : "true_up_failed_stop_pending",
+            "X-Purser-Pod-Id": podData.id
+          }
         };
       }
       granted = ext.json.granted_minor ?? trueUp;
     }
 
-    // Client may tighten a balance cap, never raise above policy config.
-    const balCap = balanceCapUsd != null && id.balanceCapHeader != null
-      ? Math.min(balanceCapUsd, id.balanceCapHeader)
-      : (balanceCapUsd ?? id.balanceCapHeader ?? null);
-    store.upsertPod({
-      pod_id: podData.id,
-      hold_id: holdId,
-      hold_token: holdToken,
-      session_id: id.sessionId,
-      agent_id: id.agentId,
-      principal_id: id.principalId,
-      cost_per_hr: actualHourly,
-      estimated_cost_per_hr: estimatedHourly,
-      granted_minor: Math.max(granted, trueUp),
-      max_duration_seconds: duration,
-      started_at_ms: nowFn(),
-      desired_status: podData.desiredStatus || "RUNNING",
-      gpu_type_id: gpuTypeId,
-      hard_stop_action: hardStopAction,
-      budget_state: auth.json.budget_state || "normal",
-      metadata: { balance_cap_usd: balCap, cloud_type: input.cloudType, image_name: podData.imageName || input.imageName }
-    });
-    rememberPodKey(podData.id, key);
+    trackPod(Math.max(granted, trueUp));
 
     const headers = {
       "X-Agent-Decision": "allowed",
@@ -672,35 +786,41 @@ export function createRunpodProxy({
     await meterPod(store.getPod(pod.pod_id), key, userAgent, { clientBalanceMinor });
   }
 
-  async function meterOnce({ runpodKey = "", userAgent = "purser-meter/0.5" } = {}) {
-    const fallbackKey = runpodKey || heldApiKey || "";
-    // Prefer a remembered pass-through key from any active pod when held key is absent.
-    let reconcileKey = fallbackKey;
-    if (!reconcileKey) {
-      for (const pod of store.listActivePods()) {
-        const k = podApiKeys.get(pod.pod_id);
-        if (k) { reconcileKey = k; break; }
-      }
+  function anyRememberedKey() {
+    for (const pod of store.listActivePods()) {
+      const k = podApiKeys.get(pod.pod_id);
+      if (k) return k;
     }
+    return "";
+  }
+
+  async function meterOnce({ runpodKey = "", userAgent = "purser-meter/0.5" } = {}) {
+    const reconcileKey = runpodKey || heldApiKey || anyRememberedKey();
     let clientBalanceMinor = null;
     if (reconcileKey) {
       const rec = await reconcile(reconcileKey, userAgent);
-      if (typeof rec.clientBalance === "number") clientBalanceMinor = usdToMinor(rec.clientBalance);
+      // Only trust balance / release holds when reconcile succeeded (never wipe on outage).
+      if (rec.ok && typeof rec.clientBalance === "number") clientBalanceMinor = usdToMinor(rec.clientBalance);
     }
+    await retryPendingStops(userAgent);
     for (const pod of store.listActivePods()) {
-      const key = keyForPod(pod.pod_id, reconcileKey);
-      await meterPod(pod, key, userAgent, { fresh: true, clientBalanceMinor });
+      await meterPod(pod, keyForPod(pod.pod_id, reconcileKey), userAgent, {
+        fresh: true, clientBalanceMinor
+      });
     }
   }
 
   async function recover(runpodKey) {
     const key = runpodKey || heldApiKey || "";
-    if (key) await reconcile(key, "purser-recover/0.5");
+    if (key) {
+      adoptKey(key);
+      await reconcile(key, "purser-recover/0.5");
+    }
+    await flagMissingKeys();
     const active = store.listActivePods();
     for (const pod of active) {
       const podKey = keyForPod(pod.pod_id, key);
       if (!podKey) continue;
-      rememberPodKey(pod.pod_id, podKey);
       await meterPod(pod, podKey, "purser-recover/0.5", { fresh: true });
     }
     return active.length;
@@ -711,25 +831,34 @@ export function createRunpodProxy({
       const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
       if (req.method === "GET" && url.pathname === "/health") {
+        const enf = enforcementStatus();
         return json(res, 200, {
-          status: "ok", service: "purser-runpod-proxy", version: "0.5.0",
+          status: enf.enforcement_degraded ? "degraded" : "ok",
+          service: "purser-runpod-proxy", version: "0.5.0",
           authorizer: authorizerUrl, active_pods: store.countActivePods(),
-          hard_stop_action: hardStopAction, warn_runway_minutes: warnRunwayMinutes
+          hard_stop_action: hardStopAction, warn_runway_minutes: warnRunwayMinutes,
+          ...enf
         });
       }
 
       if (req.method === "GET" && (url.pathname === "/v1/runpod/status" || url.pathname === "/status")) {
         const sessionId = url.searchParams.get("session_id") || req.headers["x-agent-session"] || "";
+        // Status may carry a Bearer key — adopt it to clear post-restart degraded mode.
+        adoptKey(resolveKey(req));
+        await flagMissingKeys();
         return json(res, 200, {
           session_id: sessionId || null,
           warn_runway_minutes: warnRunwayMinutes,
           hard_stop_action: hardStopAction,
+          ...enforcementStatus(),
           pods: store.listActivePods(sessionId ? { sessionId } : {}).map((p) => ({
             pod_id: p.pod_id, hold_id: p.hold_id, session_id: p.session_id, agent_id: p.agent_id,
+            principal_id: p.principal_id,
             cost_per_hr: p.cost_per_hr, granted_minor: p.granted_minor, checkpointed_minor: p.checkpointed_minor,
             last_uptime_seconds: p.last_uptime_seconds, budget_state: p.budget_state,
             hard_stopped: p.hard_stopped, gpu_type_id: p.gpu_type_id,
-            balance_floor_minor: p.balance_floor_minor
+            balance_floor_minor: p.balance_floor_minor,
+            has_api_key: Boolean(keyForPod(p.pod_id))
           })),
           signals: store.listSignals({ sessionId: sessionId || undefined, unackedOnly: url.searchParams.get("unacked") === "1" })
         }, { "Cache-Control": "no-store" });
@@ -793,6 +922,7 @@ export function createRunpodProxy({
 
         const key = resolveKey(req);
         if (!key) return json(res, 401, { errors: [{ message: "RunPod API key required" }] });
+        adoptKey(key);
 
         if (stopOp) {
           const podId = extractPodIdFromStop(gqlBody) || gqlBody.variables?.id;
@@ -856,8 +986,12 @@ export function createRunpodProxy({
 
   return {
     server, store, start, close, meterOnce, recover, reconcile, hardStopPod, operatorToken,
-    /** Test/helper: whether an in-memory pass-through key is retained for a pod. */
     hasPodApiKey: (podId) => podApiKeys.has(podId),
+    /** Test helper: simulate process restart (in-memory keys wiped; store intact). */
+    clearPassThroughKeys: () => podApiKeys.clear(),
+    adoptKey,
+    enforcementStatus,
+    pendingStops,
     estimateGrantMinor: (args) => estimateGrantMinor({ priceTable, maxCostPerHrUsd, maxDurationSeconds, ...args }),
     config: {
       authorizerUrl, upstreamUrl, maxDurationSeconds, warnRunwayMinutes,
@@ -888,5 +1022,4 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   });
   const { address } = await proxy.start(Number(getArg("--port", "8789")));
   console.log(`Purser RunPod proxy on http://${address.address}:${address.port}`);
-  console.log(`Operator token: ${proxy.operatorToken}`);
 }

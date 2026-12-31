@@ -55,7 +55,7 @@ async function proxyTo(targetBase, req, res, stripPrefix = "", mappedUrl = null)
 }
 
 export async function createHostedService(options = {}) {
-  const port = Number(options.port || envVar("PORT") || process.env.PORT || 8790);
+  const port = Number(options.port ?? envVar("PORT") ?? process.env.PORT ?? 8790);
   const host = options.host || "127.0.0.1";
   const policyPath = options.policyPath || path.join(root, "examples/policy-default.json");
   const policy = options.policy || JSON.parse(fs.readFileSync(policyPath, "utf8"));
@@ -108,6 +108,8 @@ export async function createHostedService(options = {}) {
   });
   const { server: runpodServer, address: runpodAddr } = await runpod.start(0, "127.0.0.1");
   const runpodUrl = `http://127.0.0.1:${runpodAddr.port}`;
+  // After restart, surface enforcement_degraded for tracked pods lacking an in-memory key.
+  await runpod.recover(process.env.PURSER_RUNPOD_API_KEY || "").catch(() => {});
 
   function isOperator(req) {
     return (req.headers["x-operator-token"] || "") === operatorToken;
@@ -176,9 +178,13 @@ export async function createHostedService(options = {}) {
           if (rows?.length) holds = rows;
         } catch { /* postgres may not expose sync prepare */ }
 
+        const enforcement = typeof runpod.enforcementStatus === "function"
+          ? runpod.enforcementStatus()
+          : { enforcement_degraded: false };
         return send(res, 200, {
           budget, holds, pods, signals, receipts: receipts.slice(0, 50),
-          sample_data: Boolean(budget?.sample)
+          sample_data: Boolean(budget?.sample),
+          enforcement
         }, { "Cache-Control": "no-store" });
       }
 

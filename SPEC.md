@@ -447,7 +447,7 @@ IETF `draft-xu-agent-spend-guardrails-00` defines a checkout-layer mandate envel
 3. If RunPod returns an error or null pod (e.g. GPU type unavailable), the proxy MUST `release` the hold so a client retry with a fallback GPU type can authorize independently at that type's price.
 4. The proxy MUST enforce `max_concurrent_pods` (default 1) per **principal** and against RunPod's live running pod list (§15.7) before authorize.
 5. Client headers (`X-Agent-Max-Duration-Seconds`, `X-Agent-Estimated-Max-Minor`, balance-cap) MUST NOT raise policy ceilings; they MAY only tighten them. Optional `maxHourlyRateUsd` MUST refuse (and terminate if already created) when estimate or actual `costPerHr` exceeds the ceiling.
-6. In pass-through mode the proxy MUST retain the caller's API key **in memory only** for pods it launched so background enforcement can terminate them; it MUST refuse to launch when it would be unable to enforce a hard stop. Keys MUST NEVER be written to disk, SQLite, or logs.
+6. In pass-through mode the proxy MUST retain the caller's API key **in memory only** for pods it launched so background enforcement can terminate them. Keys MUST NEVER be written to disk, SQLite, or logs. After process restart (keys wiped), status/health/dashboard MUST report `enforcement_degraded` and emit an `enforcement_degraded` signal; new launches for that principal MUST be refused until a Bearer key is presented on a non-launch request (`myself` / status) or `PURSER_RUNPOD_API_KEY` (held-key mode) is configured. Hard-stop failures MUST keep the pod tracked, emit `hard_stop_failed`, and retry with exponential backoff — including when a post-launch over-rate terminate fails.
 
 ### 15.3 Metering
 1. Spend MUST be computed as `ceil((uptimeInSeconds / 3600) * costPerHr * 10^scale)` minor units from **fresh** `pod` / `myself` observations (Benten polls ~5s while waiting for SSH; the proxy also meters on a timer and MUST re-query uptime rather than reuse a stale watermark alone).
@@ -463,13 +463,13 @@ IETF `draft-xu-agent-spend-guardrails-00` defines a checkout-layer mandate envel
 5. The proxy MUST NOT mark a pod stopped unless RunPod accepted the terminate/stop (or the pod is already absent/EXITED). On failure it MUST surface a `hard_stop_failed` signal and leave the hold active for retry.
 
 ### 15.5 Balance-floor mode
-When `X-Agent-Balance-Cap-Usd` (or proxy config `balanceCapUsd`) is set, the first `myself { clientBalance }` observation MUST register `balance_floor_minor = clientBalance_minor - cap_minor` (e.g. cap $8 from $63.85 → floor $55.85). Subsequent metering MUST treat the floor as an additional stop constraint alongside the Purser session/agent budget (hard-stop when `clientBalance_minor <= balance_floor_minor`).
+When `X-Agent-Balance-Cap-Usd` (or proxy config `balanceCapUsd`) is set, the proxy MUST register `balance_floor_minor = clientBalance_minor - cap_minor` from the launch-time `myself { clientBalance }` read (e.g. cap $8 from $63.85 → floor $55.85), not only after a later client poll. Subsequent metering MUST hard-stop when `clientBalance_minor <= balance_floor_minor`.
 
 ### 15.6 Allowlist pass-through
 Read-only queries on an allowlist (`myself`, `pod`, `pods`, `gpuTypes`, etc.) MAY be forwarded unchanged (aside from metering side effects on status responses). Launch and stop mutations are special-cased (§15.2–15.4). Any other GraphQL mutation MUST be refused (`operation_not_allowed`) and MUST NOT be forwarded.
 
 ### 15.7 Live pod reconciliation
-Before each launch authorize and on each meter tick, the proxy MUST query `myself { pods }` and: (a) finalize/commit any tracked pod that is missing or `EXITED` on RunPod (so external kills release holds); (b) count still-running remote pods toward `max_concurrent_pods` even if Purser did not launch them.
+Before each launch authorize and on each meter tick, the proxy MUST query `myself { pods }` and: (a) finalize/commit any tracked pod that is missing or `EXITED` on RunPod (so external kills release holds); (b) count still-running remote pods toward `max_concurrent_pods` even if Purser did not launch them. If the pod-list query fails or is unavailable, launches MUST fail closed (`reconcile_unavailable`). Launch authorization SHOULD be serialized (or equivalently locked) so parallel clients cannot bypass the concurrency cap between reconcile and track.
 
 ---
 

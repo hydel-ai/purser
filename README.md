@@ -66,7 +66,7 @@ Default is `$20 / session` in `examples/policy-default.json` (`defaults.per_sess
 | `PURSER_GQL_URL` / `PURSER_RUNPOD_URL` | Client: Purser RunPod GraphQL URL |
 | `PURSER_SESSION` | Client: `X-Agent-Session` value |
 | `RUNPOD_API_KEY` | Client: pass-through RunPod key (`PURSER_RUNPOD_KEY_ENV` to rename) |
-| `PURSER_RUNPOD_API_KEY` | Optional held-key mode for the proxy |
+| `PURSER_RUNPOD_API_KEY` | Optional **held** RunPod key (survives restart; recommended when Purser must enforce stop without a live client). Pass-through keys are memory-only: after a Purser restart, status shows `enforcement_degraded` and launches for that principal are refused until a Bearer key is presented on `myself`/`status` (or this held key is set). |
 | `PURSER_RUNPOD_MAX_HOURLY_USD` | Optional hard ceiling on $/hr |
 | `PURSER_RUNPOD_BALANCE_CAP_USD` | Optional RunPod balance-floor cap |
 | `PURSER_RUNPOD_MAX_DURATION_SECONDS` | Max wall time (client headers cannot raise it) |
