@@ -4,8 +4,6 @@ import http from "node:http";
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { createStorage } from "./storage/index.mjs";
-import { createReceiptExporter } from "./receipt-export.mjs";
-import { createAnchorWriter } from "./anchor.mjs";
 
 const GENESIS_HASH = "0".repeat(64);
 const DEFAULT_OPERATOR_TOKEN = "purser_operator_dev_token";
@@ -64,9 +62,7 @@ export function createAuthorizer({
   dbPath = ":memory:",
   databaseUrl = envVar("DATABASE_URL"),
   authorizerId,
-  operatorToken = DEFAULT_OPERATOR_TOKEN,
-  receiptExportDir = envVar("RECEIPT_EXPORT_DIR") || "",
-  anchorFilePath = envVar("ANCHOR_FILE") || ""
+  operatorToken = DEFAULT_OPERATOR_TOKEN
 }) {
   if (!policy || !policy.version || !policy.unit_of_account || policy.scale === undefined || !policy.defaults) {
     throw new Error("Invalid policy: missing required fields");
@@ -74,8 +70,6 @@ export function createAuthorizer({
 
   const instanceId = authorizerId || "authz_" + crypto.randomBytes(6).toString("hex");
   const storage = createStorage({ databaseUrl, dbPath });
-  const exporter = createReceiptExporter({ dir: receiptExportDir });
-  const anchorWriter = anchorFilePath ? createAnchorWriter({ backend: "file", filePath: anchorFilePath }) : null;
 
   async function appendReceipt(tx, fields, pendingExports) {
     await tx.lockScopes([`receipt_chain:${instanceId}`]);
@@ -102,15 +96,11 @@ export function createAuthorizer({
       "INSERT INTO receipts (authorizer_id, seq, receipt_id, session_id, prev_hash, hash, body_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
       [instanceId, seq, receipt_id, receipt.session_id, prev_hash, hash, JSON.stringify(receipt)]
     );
-    if (pendingExports) pendingExports.push(receipt);
     return receipt;
   }
 
-  async function flushExports(pendingExports) {
-    if (!exporter || !pendingExports || pendingExports.length === 0) return;
-    for (const r of pendingExports) {
-      await exporter.append(r);
-    }
+  async function flushExports() {
+    // Receipts are durable in storage; JSONL export / anchoring live on the ROADMAP.
   }
 
   async function recordAlert(tx, { kind, sessionId, scope, payload }) {
@@ -1364,16 +1354,6 @@ export function createAuthorizer({
     };
   }
 
-  async function publishAnchor(customWriter = anchorWriter) {
-    if (!customWriter) return null;
-    const head = await storage.get(
-      "SELECT seq, hash FROM receipts WHERE authorizer_id = ? ORDER BY seq DESC LIMIT 1",
-      [instanceId]
-    );
-    if (!head) return null;
-    return customWriter.publish({ authorizer_id: instanceId, head_seq: Number(head.seq), head_hash: head.hash });
-  }
-
   async function startServer(port = 8787, host = "127.0.0.1") {
     await storage.init();
     const server = http.createServer(async (req, res) => {
@@ -1454,8 +1434,7 @@ export function createAuthorizer({
     killSession,
     getSessionBudget,
     getReceipts,
-    getAlerts,
-    publishAnchor
+    getAlerts
   };
 }
 

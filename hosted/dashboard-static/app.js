@@ -26,25 +26,12 @@ function authHeaders() {
 async function loadBootstrap() {
   const res = await fetch("/api/bootstrap", { headers: { "Cache-Control": "no-store" } });
   const data = await res.json();
-  $("modeLabel").textContent = data.demo_mode ? "Demo / local hosted" : "Hosted";
-  $("footerMeta").textContent = `Purser ${data.version} · ${data.operators?.length || 0} operator(s)`;
+  $("modeLabel").textContent = data.demo_mode ? "Local hosted" : "Hosted";
+  $("footerMeta").textContent = `Purser ${data.version}`;
   const origin = location.origin;
   $("quickstartCode").textContent =
-`# runpod_ctl.py — two-line opt-in
-GQL_URL = "${origin}/runpod/graphql"   # was https://api.runpod.io/graphql
-
-def gql(query, variables=None):
-    headers = {
-        "Authorization": f"Bearer {RUNPOD_API_KEY}",
-        "Content-Type": "application/json",
-        "User-Agent": "benten-test/1.0",
-        "X-Agent-Session": SESSION_ID,   # add this
-        "X-Agent-Id": "benten",
-        "X-Agent-Principal": "benten_owner",
-    }
-    ...
-
-# Optional: poll checkpoint warnings
+`GQL_URL = "${origin}/runpod/graphql"  # was https://api.runpod.io/graphql
+# + header X-Agent-Session: SESSION_ID
 # GET ${origin}/runpod/v1/runpod/status?session_id=SESSION_ID`;
   return data;
 }

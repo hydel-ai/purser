@@ -313,15 +313,9 @@ Every refusal MUST return a JSON body conforming to `schemas/error.schema.json`.
 
 ---
 
-## 9. Approvals (Profile: `+Approvals`)
+## 9. Approvals (Profile: `+Approvals`) — deferred
 
-When a spend exceeds `approvals.auto_under_minor`, targets a new recipient, triggers an anomaly, or creates an open-ended commitment (`action_kind: "subscription"`), an authorizer implementing `+Approvals` creates a `pending` hold and returns `approval_required`.
-
-Normative rules:
-1. **Action-bound:** Every approval MUST bind cryptographically to the hold's `action_hash` (SHA-256 of canonical `session_id`, `agent_id`, `principal_id`, `rail`, `payee`, `estimated_max_minor`, `asset`, `scale`, `action_kind`). An approval MUST NOT be reused for another hold or altered amount/payee.
-2. **Out-of-band channel:** Approvals MUST be requested and confirmed on a channel the agent cannot read or drive (e.g., hardware-backed mobile prompt, operator console). An OTP delivered to an inbox the agent has tool access to is **not** a valid approval channel.
-3. **Single-use & expiring:** Approvals MUST expire after `approvals.expires_seconds` (transitioning `pending -> expired`).
-4. **Anomaly-only escalation:** Routine spends within caps and allowlists SHOULD auto-approve to prevent approval fatigue.
+Out-of-band, action-hash-bound approvals (`pending` holds) are defined for a future worker. See `ROADMAP.md`. Core authorizers MAY omit this profile.
 
 ---
 
@@ -364,40 +358,11 @@ Gateways MUST overwrite or validate identity headers from authenticated context 
 
 ---
 
-## 12. Optional Profiles
+## 12. Optional Profiles — deferred
 
-### 12.1 Profile: Loop & Anomaly Breakers (`+Breakers`)
-- Breakers MUST be scoped to a `session_id`, never a shared API key, so unrelated sessions continue.
-- Configurable triggers: N identical tool/payee calls with identical results, spend velocity exceeding `velocity_minor_per_minute`, or repeated failures.
-- Modes: `observe` (log only) -> `warn` (inject model notice) -> `block` (refuse with `loop_detected`).
+`+Breakers`, `+Treasury`, `+Stablecoin`, `+Anchoring`, and `+Onchain-Enforcement` are sketched in earlier drafts but have no dedicated workers in this tree. Policy schema keys may still appear; behavior beyond Core is not required for conformance. See `ROADMAP.md`.
 
-### 12.2 Profile: Treasury & Auto Top-Up (`+Treasury`)
-
-Motivation: agents that rent GPUs or call prepaid APIs stop (and on some GPU providers lose ephemeral pod data) when a prepaid balance hits zero. Some providers now let an agent buy credits itself (e.g., over MPP), turning top-ups into another spend that requires caps and receipts.
-
-**Model:**
-- **Reserve:** An operator-funded treasury reserve, separate from working rail balances. The agent MUST NOT move funds out of the reserve except through operator-registered top-up rules.
-- **Trigger:** When a registered `rail_account` drops below `low_threshold_minor`, the treasury worker requests a top-up of `topup_amount_minor` (clamped so balance does not exceed `max_balance_minor`).
-- **Caps & Idempotency:** Every top-up MUST go through `POST /v1/authorize` (`rail: "prepaid_topup"`), count against `max_topup_per_day_minor` and `max_draw_per_day_minor`, and use a trigger-scoped `idempotency_key` so repeated low-balance webhooks cannot double-fund.
-- **Destination lock:** Top-ups MUST go only to `rail_account` destinations registered in operator policy—never to an address or account supplied by the agent.
-- **Receipts & Kill Switch:** Every top-up writes a `topup` receipt with before/after balances and remaining reserve. The kill switch applies to top-ups. If the reserve cannot cover a top-up, follow `on_insufficient_reserve` (`refuse_and_alert` by default); never silently borrow.
-
-**Yield and price risk:**
-- The reserve MAY be held in yield-bearing assets. Yield is not guaranteed, and non-stable assets can lose value.
-- Operators SHOULD maintain a **dollar-stable buffer** (`reserve_floor_stable_minor`) large enough to cover expected top-ups for a chosen period so a market drawdown does not interrupt running jobs.
-- Top-up rules draw from the dollar-stable buffer first. Liquidating a non-stable asset is an explicit operator decision or policy rule, and MUST be receipted.
-- This profile defines operational controls, not an investment strategy, and makes no claim about returns.
-
-**Funding paths (Informative — as reported by an operator running GPU agents, Dec 2026; verify per provider):**
-- **Provider auto-pay:** Some prepaid GPU providers expose balance over API but offer no API to add credit; funding is card auto-pay at a dashboard threshold or hosted crypto checkout. Here the framework reads balance and burn rate, alerts/requests a top-up, and relies on a human-set monthly cap on the card or auto-pay (a dedicated virtual card per agent or provider with its own limit is a simple enforcement mechanism).
-- **On-chain transfer:** Where funding is a transfer to a deposit address (e.g., some decentralized compute networks), an agent can refill itself using a small hot wallet with per-transfer and per-period caps, refilled periodically from cold storage. The agent never holds the main reserve or stake keys.
-- **Sizing yield against a bill:** The reserve needed to fully cover a bill from yield is roughly `12 × monthly_bill ÷ APY` (about `120×` the monthly bill at 10% APY), so for most operators yield offsets part of the bill rather than paying it. Size plans to survive a large drawdown of any non-stable asset, keep 1–2 months of spend as dollar credit at the provider, and convert rewards on a regular schedule rather than letting them accumulate.
-
-### 12.3 Profile: Stablecoin & GENIUS Act Receipt Metadata (`+Stablecoin`)
-For stablecoin rails (`x402`, `mpp`, on-chain top-ups), receipts MAY include the optional `stablecoin` block (`asset`, `issuer`, `issuer_jurisdiction`, `chain`, `tx_hash`, `compliance_note`). This metadata is informational and is not a compliance determination. Note: the GENIUS Act and the OCC final rule implementing it take effect on January 18, 2027; operators should verify what reporting or issuer rules apply to their jurisdiction.
-
----
-
+Prepaid GPU balances are handled in Core via `POST /v1/balances/{id}` + RunPod adapter metering (§15), not a separate treasury worker.
 
 ---
 
@@ -449,72 +414,22 @@ These safety rails apply universally to **all** job types (LLM loops, coding age
 
 ---
 
-## 12.5 Durability, Storage & Receipt Export (Core Normative — v0.3)
+## 12.5 Durability & Storage (Core Normative — v0.3)
 
-### A. Durability & Storage (Normative)
-1. **Commit-Before-Grant:** An authorizer **MUST** durably commit a hold, its multi-scope budget reservation, and its receipt (e.g., SQLite `WAL` + `synchronous = FULL` fsync, or a PostgreSQL transactional `COMMIT`) **before** returning `201 Created` to the caller.
-2. **Fail-Closed on Storage Failure:** If the backing store is unreachable, read-only, or a transaction fails to commit, the authorizer **MUST** refuse the request with `503 Service Unavailable` and `code: "ledger_unavailable"` (`retry: "do_not_retry"`). It **MUST NOT** fall back to an in-memory counter.
-3. **Crash Recovery:** After an unexpected process crash (e.g., `SIGKILL`) and restart against the same durable store:
-   - All previously confirmed `committed`, `committed_late`, `checkpoint_committed`, `reported`, and `refunded` records **MUST** be preserved with zero double-counting on idempotency replays.
-   - Hold leases continue running by wall-clock `expires_at`, and expired holds **MUST** be reclaimed automatically without operator intervention.
-   - Each `authorizer_id` receipt hash chain **MUST** remain unbroken across restarts.
-4. **Multi-Instance Concurrency & Isolation:** Multiple authorizer instances (multiple running copies of the referee service) **MUST** either:
-   - Share **one transactional store** (e.g., PostgreSQL) and serialize multi-scope budget checks using sorted row-level locks (`SELECT ... FOR UPDATE` in deterministic key order on scope lock rows) or `SERIALIZABLE` transaction isolation so concurrent requests across instances cannot overspend any scope; **OR**
-   - Partition budgets disjointly so no scope is ever served concurrently by two independent stores.
+1. **Commit-Before-Grant:** Durably commit the hold, multi-scope reservation, and receipt (SQLite `WAL` + `synchronous=FULL`, or Postgres `COMMIT`) **before** returning `201 Created`.
+2. **Fail-Closed:** Unreachable/failed store → `503` / `ledger_unavailable`. No in-memory fallback.
+3. **Crash Recovery:** After restart against the same store, committed/checkpointed/reported/refunded rows and each `authorizer_id` receipt hash chain MUST be intact; expired holds reclaim by wall-clock `expires_at`.
+4. **Multi-Instance:** Share one transactional store with sorted row locks / `SERIALIZABLE`, or partition scopes disjointly.
 
-### B. Append-Only Receipt Export (`SHOULD`)
-- Production authorizers **SHOULD** continuously export committed receipts as append-only JSONL segments to immutable object storage (S3 / Cloudflare R2-compatible) using the key layout `<prefix>/<authorizer_id>/segment-000001.jsonl`.
-- An independent auditor **MUST** be able to rebuild and cryptographically verify each `authorizer_id` hash chain (`seq`, `prev_hash`, and `sha256(canonicalJson(receipt_without_hash))`) from the exported JSONL segments alone, without live database access (see `reference/verify-receipts.mjs`).
-
----
-
-## 12.6 Optional Profiles: `+Anchoring` & `+Onchain-Enforcement` (v0.3)
-
-### A. Profile: `+Anchoring` (Tamper-Evident Chain Heads)
-- To prove that an operator or compromised database did not rewrite historical receipts, an authorizer supporting `+Anchoring` periodically publishes the latest receipt-chain head per `authorizer_id` to a public blockchain (such as Base) or an append-only transparency log.
-- **Anchor record format (JSON):**
-  ```json
-  {
-    "protocol": "purser-anchor/v0.3",
-    "authorizer_id": "authz_primary_01",
-    "head_seq": 1420,
-    "head_hash": "e3b0c442...",
-    "ts": "2026-12-30T23:00:00.000Z",
-    "chain_target": "base:mainnet"
-  }
-  ```
-- **Privacy:** Anchor records **MUST** contain **only hashes, sequence numbers, timestamps, and `authorizer_id`**. They **MUST NOT** include payees, amounts, session IDs, principal IDs, or prompts.
-- **Verification:** Given exported receipts and an anchor record, a verifier confirms that (1) the receipt chain for `authorizer_id` is valid from `seq = 1` through `head_seq`, and (2) the receipt at `seq == head_seq` has `hash == head_hash`.
-
-### B. Profile: `+Onchain-Enforcement` (Stolen-Key Backstop for Stablecoin / TAO Rails)
-- On blockchain rails (USDC/stablecoins, x402, TAO), an attacker who steals an agent's signing key can bypass the HTTP authorizer entirely.
-- `+Onchain-Enforcement` pairs Purser with smart-contract wallets or scoped session keys—such as **ERC-4337 smart accounts** equipped with **ERC-7579 permission / spending-limit modules** (and related covenant-vault designs such as the `kx402` covenant-vault concept on UTXO chains)—so the chain itself rejects any transaction exceeding a per-period cap or targeting a non-allowlisted recipient.
-- **Composition with the Purser Authorizer:**
-  1. The **Purser Authorizer** remains the single source of truth for **cross-rail budgets** (combining LLM API spend, paid tools, cards, prepaid GPU balances, and on-chain transfers under one session/agent/principal/org policy).
-  2. **On-chain spending limits** act as a **defense-in-depth backstop ceiling** that bounds worst-case loss even if the agent's key is stolen or the HTTP authorizer is bypassed.
-  3. Completed on-chain transactions are reconciled back into the Purser ledger via `settlement_ref` (transaction hash) on `POST /v1/holds/{id}/commit` or `POST /v1/report`, deduplicated by `idempotency_key`.
+JSONL receipt export and chain-head anchoring are deferred (`ROADMAP.md`).
 
 ## 13. Conformance
 
-Purser defines three conformance levels:
-1. **Purser Core:** Implements §3–§8 and §10–§11 (all 6 Core endpoints, hold state machine, atomic multi-scope budget invariant, idempotency, fail-closed, agent-cannot-raise-limit, recipient checks, refusal schema, hash-chained receipts) and passes `conformance/run.mjs`.
-2. **Purser Core + Approvals:** Passes Core plus §9 (action-bound out-of-band approvals, `pending` state, single-use expiry).
-3. **Purser Core + Treasury:** Passes Core plus §12.2 (registered top-up targets, daily draw caps, destination lock, dollar-stable floor).
+**Purser Core:** Implements §3–§8, §10–§11, §12.4–§12.5 (Core endpoints, hold state machine, multi-scope invariant, idempotency, fail-closed, agent-cannot-raise-limit, recipient checks, refusal schema, hash-chained receipts, durability) and passes `conformance/run.mjs`. Optional profiles are not required.
 
-Additional optional profiles (`+Breakers`, `+Stablecoin`) MAY be advertised alongside any level.
+## 14. Related Work (Informative)
 
----
-
-## 14. Related Work & Open Questions
-
-### Related Work (Informative)
-- **IETF `draft-xu-agent-spend-guardrails-00`** (*Bounded Mandate Envelopes and Circuit Breakers for Autonomous AI Agent Spending*, published Dec 17, 2026: https://www.ietf.org/ietf-ftp/internet-drafts/draft-xu-agent-spend-guardrails-00.html): Defines an informational JSON envelope (BME) and deterministic two-strike circuit breaker at the consumer checkout authorization layer. **How Purser differs:** Purser is a runtime **hold-and-commit wire protocol** (`authorize / commit / release / report / kill`) designed for concurrent, multi-rail, metered-plus-fixed spend (combining LLM token gateways, MCP tools, x402/MPP, and prepaid compute top-ups under one session ledger) with formal concurrency invariants, integer minor units, and a runnable conformance suite.
-
-### Open Questions
-1. **Cross-vendor session authentication:** Should `X-Agent-Session` carry a signed token (e.g., short-lived JWT/HMAC) when an LLM gateway and a separate payment proxy are operated by different parties?
-2. **Async / deferred-settlement pricing:** How should `estimated_max_minor` be bounded for asynchronous jobs (e.g., video generation or batch APIs) whose actual cost is known hours later?
-3. **Metered overage default:** Should `allow_metered_overage` default to `true` (record true spend, block next turn) or `false` (hard-reject commit)?
-4. **Dispute & refund receipts:** Should v0.2 standardize a `refund` / `dispute` receipt state for card and escrow rails?
+IETF `draft-xu-agent-spend-guardrails-00` defines a checkout-layer mandate envelope. Purser is a runtime hold/commit wire protocol for concurrent multi-rail metered spend with integer minor units and a runnable conformance suite.
 
 ---
 

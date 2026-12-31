@@ -15,9 +15,7 @@
     "test:all": "node schemas/validate.mjs && node conformance/run.mjs --spawn && node testing/runpod/test-runpod-adapter.mjs",
     "test:runpod": "node testing/runpod/test-runpod-adapter.mjs",
     "test:postgres": "node testing/test-postgres.mjs",
-    "test:crash": "node testing/test-crash.mjs",
-    "test:export": "node testing/test-export-anchor.mjs",
-    "verify:receipts": "node reference/verify-receipts.mjs"
+    "test:crash": "node testing/test-crash.mjs"
   },
   "devDependencies": {
     "ajv": "^8.17.1",
