@@ -33,7 +33,8 @@ const PG_SCHEMA_SQL = `
     updated_at_ms BIGINT NOT NULL,
     settlement_ref TEXT,
     delivery TEXT,
-    response_json TEXT NOT NULL
+    response_json TEXT NOT NULL,
+    hold_token TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_holds_status_exp ON holds(status, expires_at_ms);
   CREATE INDEX IF NOT EXISTS idx_holds_session ON holds(root_session_id, status);
@@ -160,13 +161,41 @@ function normalizeRow(row) {
   return out;
 }
 
-export function createPostgresStorage({ databaseUrl, max = 20 } = {}) {
+function assertSafeSchema(schema) {
+  if (!schema) return null;
+  if (!/^[a-z][a-z0-9_]{0,62}$/i.test(schema)) {
+    throw new Error(`Invalid Postgres schema name: ${schema}`);
+  }
+  return schema;
+}
+
+export function createPostgresStorage({ databaseUrl, schema = null, max = 20 } = {}) {
+  const safeSchema = assertSafeSchema(schema);
   const pool = new Pool({ connectionString: databaseUrl, max });
+  if (safeSchema) {
+    pool.on("connect", (client) => {
+      client.query(`SET search_path TO ${safeSchema}`);
+    });
+  }
   let initialized = false;
 
   async function init() {
     if (initialized) return;
-    await pool.query(PG_SCHEMA_SQL);
+    if (safeSchema) {
+      // Create schema on public search_path before ledger tables.
+      const boot = await pool.connect();
+      try {
+        await boot.query("SET search_path TO public");
+        await boot.query(`CREATE SCHEMA IF NOT EXISTS ${safeSchema}`);
+        await boot.query(`SET search_path TO ${safeSchema}`);
+        await boot.query(PG_SCHEMA_SQL);
+      } finally {
+        boot.release();
+      }
+    } else {
+      await pool.query(PG_SCHEMA_SQL);
+    }
+    await pool.query("ALTER TABLE holds ADD COLUMN IF NOT EXISTS hold_token TEXT").catch(() => {});
     initialized = true;
   }
 

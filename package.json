@@ -1,32 +1,66 @@
 {
   "name": "@hydel-ai/purser",
-  "version": "0.3.0",
-  "private": true,
-  "type": "module",
-  "description": "Open spend-authorization protocol, JSON Schemas, Core reference implementation, and conformance suite for AI agents interacting with money.",
+  "version": "0.5.0",
+  "description": "Hold money before an AI agent spends it. Meter while it runs. Warn, then stop.",
   "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "purser": "./bin/purser.mjs"
+  },
+  "files": [
+    "bin",
+    "hosted",
+    "reference",
+    "examples",
+    "schemas",
+    "conformance",
+    "Dockerfile",
+    "README.md",
+    "LICENSE",
+    "SPEC.md"
+  ],
   "scripts": {
-    "validate-schemas": "node schemas/validate.mjs",
+    "purser": "node bin/purser.mjs",
+    "start:hosted": "node bin/purser.mjs",
     "start:authorizer": "node reference/authorizer.mjs --policy examples/policy.json --port 8787",
     "start:proxy": "node reference/openai-proxy.mjs --authorizer http://127.0.0.1:8787 --port 8788",
+    "start:runpod": "node reference/runpod-proxy.mjs --authorizer http://127.0.0.1:8787 --port 8789",
+    "dev": "next dev -H 0.0.0.0 -p 3000",
+    "build": "next build",
+    "start": "next start -H 0.0.0.0 -p ${PORT:-3000}",
+    "validate-schemas": "node schemas/validate.mjs",
     "test:conformance": "node conformance/run.mjs",
-    "test:all": "node schemas/validate.mjs && node conformance/run.mjs --spawn",
+    "test:demo": "node testing/demo/test-demo.mjs",
+    "test:all": "node schemas/validate.mjs && node conformance/run.mjs --spawn && node testing/runpod/test-runpod-adapter.mjs && node testing/demo/test-demo.mjs",
+    "test:runpod": "node testing/runpod/test-runpod-adapter.mjs",
     "test:postgres": "node testing/test-postgres.mjs",
-    "test:crash": "node testing/test-crash.mjs",
-    "test:export": "node testing/test-export-anchor.mjs",
-    "verify:receipts": "node reference/verify-receipts.mjs"
+    "test:crash": "node testing/test-crash.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
-    "embedded-postgres": "^19.0.0-beta.20"
-  },
-  "dependencies": {
-    "pg": "^8.23.1"
+    "embedded-postgres": "^19.0.0-beta.20",
+    "next": "^15.5.31",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "homepage": "https://github.com/hydel-ai/purser",
   "repository": {
     "type": "git",
     "url": "https://github.com/hydel-ai/purser.git"
-  }
+  },
+  "keywords": [
+    "agents",
+    "spend",
+    "budget",
+    "openai",
+    "runpod",
+    "authorization"
+  ]
 }

@@ -22,10 +22,12 @@ let baseUrl = args.find((a) => /^https?:\/\//.test(a));
 
 let cleanup = async () => {};
 let proxyUrl = null;
+let operatorBearer = process.env.PURSER_OPERATOR_TOKEN || process.env.AMF_OPERATOR_TOKEN || "";
 
 if (spawnMode && !baseUrl) {
   const policy = JSON.parse(fs.readFileSync(path.join(root, "examples/policy.json"), "utf8"));
   const authorizer = createAuthorizer({ policy, dbPath: ":memory:" });
+  operatorBearer = authorizer.operatorToken;
   const { server, address } = await authorizer.startServer(0, "127.0.0.1");
   baseUrl = `http://127.0.0.1:${address.port}`;
 
@@ -40,6 +42,11 @@ if (spawnMode && !baseUrl) {
   };
 }
 
+if (!operatorBearer) {
+  console.error("Set PURSER_OPERATOR_TOKEN when pointing conformance at an external authorizer.");
+  process.exit(1);
+}
+
 async function post(p, body, headers = {}) {
   const res = await fetch(`${baseUrl}${p}`, {
     method: "POST",
@@ -50,13 +57,15 @@ async function post(p, body, headers = {}) {
   return { status: res.status, headers: res.headers, json };
 }
 
-async function get(p) {
-  const res = await fetch(`${baseUrl}${p}`);
+async function get(p, headers = {}) {
+  const res = await fetch(`${baseUrl}${p}`, { headers });
   const json = await res.json();
   return { status: res.status, headers: res.headers, json };
 }
 
 const uid = () => crypto.randomUUID().slice(0, 10);
+const withHold = (authJson, body = {}) => ({ ...body, hold_token: authJson.hold_token });
+
 const results = [];
 
 async function test(name, fn) {
@@ -102,11 +111,11 @@ try {
     assert.equal(a1.json.remaining.session, 4500000);
 
     // Commit for less than granted (200k of 500k) -> 300k released back
-    const c1 = await post(`/v1/holds/${a1.json.hold_id}/commit`, {
+    const c1 = await post(`/v1/holds/${a1.json.hold_id}/commit`, withHold(a1.json, {
       actual_minor: 200000,
       settlement_ref: "chatcmpl_1",
       delivery: "delivered"
-    });
+    }));
     assert.equal(c1.status, 200);
     assert.equal(c1.json.status, "committed");
     assert.equal(c1.json.released_minor, 300000);
@@ -126,7 +135,7 @@ try {
     assert.equal(a2.status, 201);
     assert.equal(a2.json.remaining.session, 4400000);
 
-    const rel = await post(`/v1/holds/${a2.json.hold_id}/release`, { reason: "upstream_500" });
+    const rel = await post(`/v1/holds/${a2.json.hold_id}/release`, withHold(a2.json, { reason: "upstream_500" }));
     assert.equal(rel.status, 200);
     assert.equal(rel.json.status, "released");
     assert.equal(rel.json.remaining.session, 4800000);
@@ -216,7 +225,7 @@ try {
     assert.equal(b.json.scopes.session.held_minor, 0);
     assert.equal(b.json.scopes.session.remaining_minor, 5000000);
 
-    const late = await post(`/v1/holds/${a1.json.hold_id}/commit`, { actual_minor: 100000 });
+    const late = await post(`/v1/holds/${a1.json.hold_id}/commit`, withHold(a1.json, { actual_minor: 100000 }));
     assert.equal(late.status, 409);
     assert.equal(late.json.code, "invalid_state_transition");
   });
@@ -329,7 +338,7 @@ try {
   await test("09. kill switch isolates killed session without breaking other sessions", async () => {
     const sidKilled = "sess_kill_" + uid();
     const sidOther = "sess_alive_" + uid();
-    const k = await post(`/v1/sessions/${sidKilled}/kill`, { reason: "looping" });
+    const k = await post(`/v1/sessions/${sidKilled}/kill`, { reason: "looping" }, { Authorization: `Bearer ${operatorBearer}` });
     assert.equal(k.status, 200);
     assert.equal(k.json.status, "killed");
 
@@ -383,7 +392,8 @@ try {
   });
 
   await test("11. append-only receipt hash chain & schema validation", async () => {
-    const r = await get("/v1/receipts");
+    // Full-ledger listing is operator-authenticated (agents must pass session_id).
+    const r = await get("/v1/receipts", { Authorization: `Bearer ${operatorBearer}` });
     assert.equal(r.status, 200);
     const list = r.json.receipts;
     assert.ok(list.length >= 10, "expected receipts to be recorded");
@@ -414,7 +424,7 @@ try {
       asset: "USD"
     });
     assert.equal(a.status, 201);
-    const c = await post(`/v1/holds/${a.json.hold_id}/commit`, { actual_minor: 200000, settlement_ref: "tx_dedup" });
+    const c = await post(`/v1/holds/${a.json.hold_id}/commit`, withHold(a.json, { actual_minor: 200000, settlement_ref: "tx_dedup" }));
     assert.equal(c.status, 200);
     const r = await post("/v1/report", {
       idempotency_key: ik,
@@ -456,7 +466,7 @@ try {
       assert.equal(json.choices[0].message.content, "mock ok");
 
       // Kill the session and verify proxy refuses before upstream
-      await post(`/v1/sessions/${sid}/kill`, { reason: "test_proxy_kill" });
+      await post(`/v1/sessions/${sid}/kill`, { reason: "test_proxy_kill" }, { Authorization: `Bearer ${operatorBearer}` });
       const res2 = await fetch(`${proxyUrl}/v1/chat/completions`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Agent-Session": sid },
@@ -500,7 +510,7 @@ try {
         rail: "tool", payee: "api.openai.com", estimated_max_minor: 1000000, asset: "USD"
       });
       assert.equal(h.status, 201);
-      await post(`/v1/holds/${h.json.hold_id}/commit`, { actual_minor: 1000000, settlement_ref: "tx_fill_" + i });
+      await post(`/v1/holds/${h.json.hold_id}/commit`, withHold(h.json, { actual_minor: 1000000, settlement_ref: "tx_fill_" + i }));
     }
     // Create a 700k hold with 1s TTL that expires, then rail charges 1.2M late -> pushes session to 5.2M (> 5M cap)
     const hLate = await post("/v1/authorize", {
@@ -511,11 +521,11 @@ try {
     assert.equal(hLate.status, 201);
     await new Promise((r) => setTimeout(r, 1150));
 
-    const cLate = await post(`/v1/holds/${hLate.json.hold_id}/commit`, {
+    const cLate = await post(`/v1/holds/${hLate.json.hold_id}/commit`, withHold(hLate.json, {
       actual_minor: 1200000,
       settlement_ref: "tx_late_settled_999",
       delivery: "delivered"
-    });
+    }));
     assert.equal(cLate.status, 200);
     assert.equal(cLate.json.status, "committed_late");
     assert.equal(cLate.json.over_limit, true);
@@ -547,7 +557,7 @@ try {
       rail: "card", payee: "api.openai.com", estimated_max_minor: 1000000, asset: "USD"
     });
     assert.equal(a.status, 201);
-    const c = await post(`/v1/holds/${a.json.hold_id}/commit`, { actual_minor: 1000000, settlement_ref: "ch_card_01" });
+    const c = await post(`/v1/holds/${a.json.hold_id}/commit`, withHold(a.json, { actual_minor: 1000000, settlement_ref: "ch_card_01" }));
     assert.equal(c.status, 200);
 
     // Agent caller MUST be rejected with 403 unauthorized_caller
@@ -560,7 +570,7 @@ try {
     assert.equal((await agentAttempt.json()).code, "unauthorized_caller");
 
     // Operator refund in default operator_approval mode -> pending_approval (budget NOT credited yet)
-    const opHeaders = { "Content-Type": "application/json", Authorization: "Bearer purser_operator_dev_token" };
+    const opHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${operatorBearer}` };
     const r1 = await fetch(`${baseUrl}/v1/refunds`, {
       method: "POST",
       headers: opHeaders,
@@ -594,10 +604,14 @@ try {
       idempotency_key: "auto_h_" + uid(), session_id: "s_auto", agent_id: "a", principal_id: "p",
       rail: "card", payee: "api.openai.com", estimated_max_minor: 500000, asset: "USD"
     });
-    await autoAuth.commitHold(ah.body.hold_id, { actual_minor: 500000, settlement_ref: "ch_auto" });
+    await autoAuth.commitHold(ah.body.hold_id, {
+      actual_minor: 500000,
+      settlement_ref: "ch_auto",
+      hold_token: ah.body.hold_token
+    });
     const ar = await autoAuth.recordRefund(
       { idempotency_key: "auto_r_" + uid(), hold_id: ah.body.hold_id, amount_minor: 200000 },
-      { authorization: "Bearer purser_operator_dev_token" }
+      { authorization: `Bearer ${autoAuth.operatorToken}` }
     );
     assert.equal(ar.status, 201);
     assert.equal(ar.body.credit_status, "credited");
@@ -616,16 +630,16 @@ try {
     assert.equal(a.status, 201);
 
     // Extend lease TTL and add 500k
-    const ext = await post(`/v1/holds/${a.json.hold_id}/extend`, { additional_ttl_seconds: 300, additional_minor: 500000 });
+    const ext = await post(`/v1/holds/${a.json.hold_id}/extend`, withHold(a.json, { additional_ttl_seconds: 300, additional_minor: 500000 }));
     assert.equal(ext.status, 200);
     assert.equal(ext.json.granted_minor, 1500000);
 
     // Checkpoint #1 (400k) and Checkpoint #2 (500k) on the same lease
-    const cp1 = await post(`/v1/holds/${a.json.hold_id}/checkpoint`, { idempotency_key: "cp1_" + uid(), checkpoint_minor: 400000, settlement_ref: "gpu_hr_1" });
+    const cp1 = await post(`/v1/holds/${a.json.hold_id}/checkpoint`, withHold(a.json, { idempotency_key: "cp1_" + uid(), checkpoint_minor: 400000, settlement_ref: "gpu_hr_1" }));
     assert.equal(cp1.status, 200);
     assert.equal(cp1.json.total_checkpointed_minor, 400000);
 
-    const cp2 = await post(`/v1/holds/${a.json.hold_id}/checkpoint`, { idempotency_key: "cp2_" + uid(), checkpoint_minor: 500000, settlement_ref: "gpu_hr_2" });
+    const cp2 = await post(`/v1/holds/${a.json.hold_id}/checkpoint`, withHold(a.json, { idempotency_key: "cp2_" + uid(), checkpoint_minor: 500000, settlement_ref: "gpu_hr_2" }));
     assert.equal(cp2.status, 200);
     assert.equal(cp2.json.total_checkpointed_minor, 900000);
 
@@ -644,7 +658,7 @@ try {
         idempotency_key: "lw_" + i + "_" + uid(), session_id: sid, agent_id: aid, principal_id: pid,
         rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000000, asset: "USD"
       });
-      await post(`/v1/holds/${h.json.hold_id}/commit`, { actual_minor: 1000000, settlement_ref: "lw_" + i });
+      await post(`/v1/holds/${h.json.hold_id}/commit`, withHold(h.json, { actual_minor: 1000000, settlement_ref: "lw_" + i }));
     }
     const hWarn = await post("/v1/authorize", {
       idempotency_key: "lw_warn_" + uid(), session_id: sid, agent_id: aid, principal_id: pid,
@@ -659,7 +673,7 @@ try {
     // Prepaid balance runway warning (RunPod-style balance)
     const bal = await post(`/v1/balances/runpod_${sid}`, {
       session_id: sid, rail: "gpu", balance_minor: 500000, burn_rate_minor_per_sec: 2000, low_threshold_minor: 1000000, low_runway_seconds: 300
-    });
+    }, { Authorization: `Bearer ${operatorBearer}` });
     assert.equal(bal.status, 200);
     assert.equal(bal.json.budget_low, true);
     assert.equal(bal.json.runway_seconds, 250);
@@ -675,14 +689,14 @@ try {
         idempotency_key: "rs_" + i + "_" + uid(), session_id: sid, agent_id: aid, principal_id: pid,
         rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000000, asset: "USD"
       });
-      await post(`/v1/holds/${h.json.hold_id}/commit`, { actual_minor: 1000000, settlement_ref: "rs_" + i });
+      await post(`/v1/holds/${h.json.hold_id}/commit`, withHold(h.json, { actual_minor: 1000000, settlement_ref: "rs_" + i }));
     }
     const h5 = await post("/v1/authorize", {
       idempotency_key: "rs_5_" + uid(), session_id: sid, agent_id: aid, principal_id: pid,
       rail: "llm", payee: "api.openai.com", estimated_max_minor: 750000, asset: "USD"
     });
     assert.equal(h5.status, 201);
-    await post(`/v1/holds/${h5.json.hold_id}/commit`, { actual_minor: 750000, settlement_ref: "rs_5" });
+    await post(`/v1/holds/${h5.json.hold_id}/commit`, withHold(h5.json, { actual_minor: 750000, settlement_ref: "rs_5" }));
 
     // Normal work MUST now be refused with budget_soft_stop (checkpoint_allowed: true)
     const normalBlocked = await post("/v1/authorize", {
@@ -701,7 +715,7 @@ try {
       rail: "llm", payee: "api.openai.com", estimated_max_minor: 250000, asset: "USD", purpose: "checkpoint"
     });
     assert.equal(cp.status, 201);
-    await post(`/v1/holds/${cp.json.hold_id}/commit`, { actual_minor: 250000, settlement_ref: "rs_cp" });
+    await post(`/v1/holds/${cp.json.hold_id}/commit`, withHold(cp.json, { actual_minor: 250000, settlement_ref: "rs_cp" }));
 
     // Reserve exhausted -> hard_stop refuses even purpose='checkpoint'
     const hardStop = await post("/v1/authorize", {
@@ -720,8 +734,8 @@ try {
     const a2 = createAuthorizer({ policy: pol, authorizerId: "authz_replica_b" });
     await a1.authorize({ idempotency_key: "m1", session_id: "s1", agent_id: "ag", principal_id: "pr", rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000, asset: "USD" });
     await a2.authorize({ idempotency_key: "m2", session_id: "s1", agent_id: "ag", principal_id: "pr", rail: "llm", payee: "api.openai.com", estimated_max_minor: 1000, asset: "USD" });
-    const r1 = (await a1.getReceipts()).body.receipts[0];
-    const r2 = (await a2.getReceipts()).body.receipts[0];
+    const r1 = (await a1.getReceipts("s1")).body.receipts[0];
+    const r2 = (await a2.getReceipts("s1")).body.receipts[0];
     assert.equal(r1.authorizer_id, "authz_replica_a");
     assert.equal(r2.authorizer_id, "authz_replica_b");
     assert.equal(r1.seq, 1);
@@ -744,7 +758,11 @@ try {
     assert.equal(h.body.locked_fx_rate.numerator, 11);
     // Mutate policy FX rate mid-flight -> commit MUST still use locked 11/10 rate
     pol.assets.EUR.rate_to_unit_numerator = 20;
-    const c = await fxAuth.commitHold(h.body.hold_id, { actual_minor: 100000, settlement_ref: "eur_tx" });
+    const c = await fxAuth.commitHold(h.body.hold_id, {
+      actual_minor: 100000,
+      settlement_ref: "eur_tx",
+      hold_token: h.body.hold_token
+    });
     assert.equal(c.status, 200);
     assert.equal(c.body.actual_minor, 110000);
 
@@ -754,7 +772,10 @@ try {
       rail: "x402", payee: "0x1111111111111111111111111111111111111111", estimated_max_minor: 50000, asset: "USDC:eip155:8453",
       action_kind: "allowance"
     });
-    const rel = await fxAuth.releaseHold(al.body.hold_id, { reason: "allowance_revoked" });
+    const rel = await fxAuth.releaseHold(al.body.hold_id, {
+      reason: "allowance_revoked",
+      hold_token: al.body.hold_token
+    });
     assert.equal(rel.status, 200);
     const alRecs = (await fxAuth.getReceipts("s_al")).body.receipts;
     assert.ok(alRecs.some((r) => r.decision === "allowance_released"));

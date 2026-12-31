@@ -28,7 +28,8 @@ const SCHEMA_SQL = `
     updated_at_ms INTEGER NOT NULL,
     settlement_ref TEXT,
     delivery TEXT,
-    response_json TEXT NOT NULL
+    response_json TEXT NOT NULL,
+    hold_token TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_holds_status_exp ON holds(status, expires_at_ms);
   CREATE INDEX IF NOT EXISTS idx_holds_session ON holds(root_session_id, status);
@@ -137,6 +138,11 @@ export function createSqliteStorage({ dbPath = ":memory:" } = {}) {
   db.exec("PRAGMA synchronous = FULL;");
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA_SQL);
+  try {
+    db.exec("ALTER TABLE holds ADD COLUMN hold_token TEXT");
+  } catch {
+    /* already present */
+  }
 
   const txApi = {
     async lockScopes() {

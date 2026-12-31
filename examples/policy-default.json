@@ -1,0 +1,77 @@
+{
+  "version": "0.4",
+  "policy_id": "pol_default_local",
+  "unit_of_account": "USD",
+  "scale": 6,
+  "assets": {
+    "USD": {
+      "scale": 6,
+      "rate_to_unit_numerator": 1,
+      "rate_to_unit_denominator": 1
+    }
+  },
+  "fail_closed": true,
+  "require_session_id": true,
+  "allow_metered_overage": true,
+  "defaults": {
+    "per_payment_minor": 10000000,
+    "per_session_minor": 20000000,
+    "per_day_minor": 69000000,
+    "period_window": "rolling",
+    "count_outstanding_allowances": true,
+    "low_budget_threshold_pct": 15,
+    "low_runway_seconds": 600,
+    "shutdown_reserve_minor": 500000
+  },
+  "org": {
+    "per_month_minor": 200000000,
+    "period_window": "calendar"
+  },
+  "principals": {},
+  "agents": {},
+  "rails": {
+    "gpu": {
+      "per_day_minor": 69000000,
+      "period_window": "rolling"
+    },
+    "llm": {
+      "per_day_minor": 69000000,
+      "period_window": "rolling"
+    }
+  },
+  "reservations": {
+    "default_lease_seconds": 600,
+    "max_lease_seconds": 3600,
+    "unknown_cost": "refuse"
+  },
+  "recipients": {
+    "mode": "allowlist",
+    "allow": [
+      "api.runpod.io",
+      "api.openai.com",
+      "api.anthropic.com"
+    ],
+    "lookalike_check": true,
+    "trust_history": false
+  },
+  "breakers": {
+    "scope": "session",
+    "identical_call_threshold": 8,
+    "velocity_minor_per_minute": 10000000,
+    "mode": "block"
+  },
+  "treasury": {
+    "enabled": false,
+    "reserve_floor_stable_minor": 0,
+    "max_draw_per_day_minor": 0,
+    "on_insufficient_reserve": "refuse_and_alert",
+    "targets": []
+  },
+  "kill_switch": {
+    "all": false,
+    "paused_sessions": [],
+    "paused_agents": [],
+    "paused_principals": []
+  },
+  "refund_crediting": "operator_approval"
+}

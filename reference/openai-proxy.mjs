@@ -99,7 +99,9 @@ export function createOpenAIProxy({
     const agentId = req.headers["x-agent-id"] || "openai-proxy-client";
     const principalId = req.headers["x-agent-principal"] || "default-principal";
     const purpose = req.headers["x-agent-purpose"] || "work";
-    const idemKey = req.headers["idempotency-key"] || "px_" + crypto.randomBytes(10).toString("hex");
+    // Always mint a fresh authorize key so client Idempotency-Key replay cannot
+    // re-run a paid upstream call against a prior hold.
+    const idemKey = "px_" + crypto.randomBytes(10).toString("hex");
     const promptChars = JSON.stringify(body.messages || []).length;
     const promptTokens = estimatePromptTokens(body);
 
@@ -159,7 +161,17 @@ export function createOpenAIProxy({
       return res.end(JSON.stringify(authJson));
     }
 
+    if (authRes.headers.get("x-idempotent-replay") === "true") {
+      res.writeHead(409, { "Content-Type": "application/json", "X-Agent-Decision": "refused" });
+      return res.end(JSON.stringify({
+        error: "conflict",
+        code: "idempotent_replay",
+        message: "Authorize replay cannot re-execute upstream spend."
+      }));
+    }
+
     const holdId = authJson.hold_id;
+    const holdToken = authJson.hold_token;
     const grantedMinor = authJson.granted_minor;
 
     // 2. Normative v0.2: derive max_tokens strictly from granted dollar amount & model price
@@ -180,7 +192,7 @@ export function createOpenAIProxy({
         await fetch(`${authorizerUrl}/v1/holds/${holdId}/release`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reason: "grant_too_small" })
+          body: JSON.stringify({ reason: "grant_too_small", hold_token: holdToken })
         });
       } catch {}
       res.writeHead(403, { "Content-Type": "application/json", "X-Agent-Decision": "refused" });
@@ -209,7 +221,7 @@ export function createOpenAIProxy({
         await fetch(`${authorizerUrl}/v1/holds/${holdId}/release`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reason })
+          body: JSON.stringify({ reason, hold_token: holdToken })
         });
       } catch {}
     };
@@ -218,7 +230,12 @@ export function createOpenAIProxy({
       const cRes = await fetch(`${authorizerUrl}/v1/holds/${holdId}/commit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ actual_minor: actual, settlement_ref: settlementRef, delivery })
+        body: JSON.stringify({
+          actual_minor: actual,
+          settlement_ref: settlementRef,
+          delivery,
+          hold_token: holdToken
+        })
       });
       const cJson = await cRes.json();
       return { cRes, cJson };

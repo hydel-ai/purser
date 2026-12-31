@@ -55,6 +55,7 @@
     "allow": [
       "api.openai.com",
       "api.anthropic.com",
+      "api.runpod.io",
       "0x1111111111111111111111111111111111111111"
     ],
     "lookalike_check": true,

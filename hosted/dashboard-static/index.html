@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Purser</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Serif:wght@500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg" aria-hidden="true"></div>
+  <header class="top">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"></span>
+      <div>
+        <h1>Purser</h1>
+        <p class="tag">Spend authorizer for agents</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <label class="field inline">
+        <span>Session</span>
+        <input id="sessionId" type="text" placeholder="sess_…" value="" autocomplete="off" />
+      </label>
+      <label class="field inline">
+        <span>Operator token</span>
+        <input id="opToken" type="password" placeholder="op_… (printed at startup)" autocomplete="off" />
+      </label>
+      <button type="button" id="refreshBtn" class="btn primary">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero-status" id="statusBanner">
+      <p class="eyebrow" id="modeLabel">Loading…</p>
+      <h2 id="budgetHeadline">—</h2>
+      <p class="sub" id="budgetSub">Point Benten at the RunPod proxy, set a session budget, and live holds show up here.</p>
+    </section>
+
+    <section class="grid">
+      <article class="panel">
+        <header>
+          <h3>Live holds</h3>
+          <p>Reserved budget not yet committed</p>
+        </header>
+        <div id="holdsTable" class="table-wrap"></div>
+      </article>
+
+      <article class="panel">
+        <header>
+          <h3>RunPod pods</h3>
+          <p>Metered GPU leases</p>
+        </header>
+        <div id="podsTable" class="table-wrap"></div>
+      </article>
+
+      <article class="panel">
+        <header>
+          <h3>Spend &amp; receipts</h3>
+          <p>Recent ledger events</p>
+        </header>
+        <div id="receiptsTable" class="table-wrap"></div>
+      </article>
+
+      <article class="panel">
+        <header>
+          <h3>Checkpoint signals</h3>
+          <p>warn → soft_stop → hard_stop</p>
+        </header>
+        <div id="signalsTable" class="table-wrap"></div>
+      </article>
+    </section>
+
+    <section class="panel quickstart">
+      <header>
+        <h3>Get started</h3>
+        <p>Point your agent at this host</p>
+      </header>
+      <pre id="quickstartCode" class="code"></pre>
+    </section>
+  </main>
+
+  <footer>
+    <span id="footerMeta">Purser hosted</span>
+  </footer>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
+

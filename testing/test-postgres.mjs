@@ -17,15 +17,18 @@ await epg.initialise();
 await epg.start();
 await epg.createDatabase("purser_test");
 
+const testOperatorToken = `op_test_${crypto.randomBytes(16).toString("hex")}`;
+
 function spawnAuth(authPort, authId) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [
       path.join(root, "reference/authorizer.mjs"),
       "--policy", path.join(root, "examples/policy.json"),
       "--port", String(authPort),
-      "--id", authId
+      "--id", authId,
+      "--operator-token", testOperatorToken
     ], {
-      env: { ...process.env, PURSER_DATABASE_URL: dbUrl },
+      env: { ...process.env, PURSER_DATABASE_URL: dbUrl, PURSER_OPERATOR_TOKEN: testOperatorToken },
       stdio: ["ignore", "pipe", "pipe"]
     });
     let errBuf = "";
@@ -49,7 +52,11 @@ try {
   // Part A: Run full 22-test conformance suite against Postgres-backed authorizer
   console.log("\n=== PART A: Full 22-test Conformance Suite against PostgreSQL ===");
   p1 = await spawnAuth(18787, "authz_pg_conformance");
-  await runCmd(process.execPath, [path.join(root, "conformance/run.mjs"), "http://127.0.0.1:18787"], process.env);
+  await runCmd(
+    process.execPath,
+    [path.join(root, "conformance/run.mjs"), "http://127.0.0.1:18787"],
+    { ...process.env, PURSER_OPERATOR_TOKEN: testOperatorToken }
+  );
   p1.kill("SIGTERM");
   await new Promise((r) => setTimeout(r, 200));
 
@@ -87,7 +94,9 @@ try {
 
   // Verify distinct, unbroken per-authorizer_id receipt chains on both nodes
   for (const [nodePort, aid] of [[18791, "authz_pg_node_1"], [18792, "authz_pg_node_2"]]) {
-    const rRes = await fetch(`http://127.0.0.1:${nodePort}/v1/receipts`);
+    const rRes = await fetch(`http://127.0.0.1:${nodePort}/v1/receipts`, {
+      headers: { Authorization: `Bearer ${testOperatorToken}` }
+    });
     const { receipts } = await rRes.json();
     assert.ok(receipts.length >= 20, `Expected >=20 receipts on ${aid}, got ${receipts.length}`);
     let prev = "0".repeat(64);
