@@ -1,5 +1,6 @@
 {
   "hold_id": "hold_01j9xyz789",
+  "hold_token": "htok_example_token_value_16",
   "status": "held",
   "idempotency_key": "intent_01j9abc123",
   "session_id": "sess_42",

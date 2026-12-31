@@ -33,7 +33,8 @@ const PG_SCHEMA_SQL = `
     updated_at_ms BIGINT NOT NULL,
     settlement_ref TEXT,
     delivery TEXT,
-    response_json TEXT NOT NULL
+    response_json TEXT NOT NULL,
+    hold_token TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_holds_status_exp ON holds(status, expires_at_ms);
   CREATE INDEX IF NOT EXISTS idx_holds_session ON holds(root_session_id, status);
@@ -194,6 +195,7 @@ export function createPostgresStorage({ databaseUrl, schema = null, max = 20 } =
     } else {
       await pool.query(PG_SCHEMA_SQL);
     }
+    await pool.query("ALTER TABLE holds ADD COLUMN IF NOT EXISTS hold_token TEXT").catch(() => {});
     initialized = true;
   }
 

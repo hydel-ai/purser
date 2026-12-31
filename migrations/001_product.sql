@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS projects (
   owner_user_id TEXT NOT NULL REFERENCES users(id),
   name TEXT NOT NULL,
   policy_json TEXT NOT NULL,
-  created_at_ms BIGINT NOT NULL
+  created_at_ms BIGINT NOT NULL,
+  operator_token TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_projects_owner ON projects(owner_user_id);
 

@@ -21,6 +21,11 @@ export const DEFAULT_GPU_PRICE_TABLE_USD = {
 
 const LAUNCH = new Set(["podFindAndDeployOnDemand", "podRentInterruptable"]);
 const STOP = new Set(["podTerminate", "podStop"]);
+/** Read-only / status GraphQL roots allowed without a spend authorize. */
+const READ_ALLOW = new Set([
+  "myself", "pod", "pods", "gpuTypes", "cpuTypes", "dataCenter", "dataCenters",
+  "countryCodes", "lowestPrice", "savingsPlans"
+]);
 
 export function detectGraphqlOperations(query = "") {
   const cleaned = String(query).replace(/#[^\n]*/g, "").replace(/"(?:\\.|[^"\\])*"/g, '""');
@@ -195,7 +200,12 @@ export function createRunpodProxy({
     }));
     await authz(`/v1/holds/${pod.hold_id}/commit`, {
       method: "POST",
-      body: { actual_minor: spent, settlement_ref: `runpod:${pod.pod_id}`, delivery: "unknown" }
+      body: {
+        actual_minor: spent,
+        settlement_ref: `runpod:${pod.pod_id}`,
+        delivery: "unknown",
+        hold_token: pod.hold_token
+      }
     });
     store.markHardStopped(pod.pod_id);
     await emitSignal(pod, "hard_stop", "hard_stop", 0, { reason, action });
@@ -210,7 +220,8 @@ export function createRunpodProxy({
       body: {
         actual_minor: Math.max(spent, pod.checkpointed_minor),
         settlement_ref: `runpod:${pod.pod_id}`,
-        delivery: "delivered"
+        delivery: "delivered",
+        hold_token: pod.hold_token
       }
     });
     store.markHardStopped(pod.pod_id);
@@ -250,7 +261,8 @@ export function createRunpodProxy({
     const estimated = id.estimatedMaxHeader || estimateGrantMinor({
       gpuTypeId, gpuCount, maxDurationSeconds: duration, priceTable, maxCostPerHrUsd
     });
-    const idemKey = id.idemKey || `runpod_launch_${crypto.randomBytes(10).toString("hex")}`;
+    // Fresh authorize key per attempt — client Idempotency-Key must not re-fire paid launches.
+    const idemKey = `runpod_launch_${crypto.randomBytes(10).toString("hex")}`;
 
     let auth;
     try {
@@ -291,11 +303,19 @@ export function createRunpodProxy({
         }
       };
     }
+    if (auth.res.headers.get("x-idempotent-replay") === "true") {
+      return {
+        status: 409,
+        body: { errors: [{ message: "Duplicate launch authorize; refusing to re-call RunPod", extensions: { code: "idempotent_replay" } }] },
+        headers: { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": "idempotent_replay" }
+      };
+    }
 
     const holdId = auth.json.hold_id;
+    const holdToken = auth.json.hold_token;
     const key = resolveKey(req);
     if (!key) {
-      await authz(`/v1/holds/${holdId}/release`, { method: "POST", body: { reason: "missing_runpod_api_key" } });
+      await authz(`/v1/holds/${holdId}/release`, { method: "POST", body: { reason: "missing_runpod_api_key", hold_token: holdToken } });
       return {
         status: 401,
         body: { errors: [{ message: "RunPod API key required (Authorization: Bearer) or PURSER_RUNPOD_API_KEY" }] },
@@ -308,7 +328,7 @@ export function createRunpodProxy({
     const podData = up.body?.data?.[field];
 
     if (!podData || up.body?.errors?.length) {
-      await authz(`/v1/holds/${holdId}/release`, { method: "POST", body: { reason: "runpod_launch_failed" } });
+      await authz(`/v1/holds/${holdId}/release`, { method: "POST", body: { reason: "runpod_launch_failed", hold_token: holdToken } });
       return {
         status: up.status >= 400 ? up.status : 200,
         body: up.body,
@@ -322,11 +342,11 @@ export function createRunpodProxy({
     if (trueUp > granted) {
       const ext = await authz(`/v1/holds/${holdId}/extend`, {
         method: "POST",
-        body: { additional_ttl_seconds: 60, additional_minor: trueUp - granted }
+        body: { additional_ttl_seconds: 60, additional_minor: trueUp - granted, hold_token: holdToken }
       });
       if (!ext.res.ok) {
         await terminatePod(key, podData.id, req.headers["user-agent"]);
-        await authz(`/v1/holds/${holdId}/release`, { method: "POST", body: { reason: "true_up_refused" } });
+        await authz(`/v1/holds/${holdId}/release`, { method: "POST", body: { reason: "true_up_refused", hold_token: holdToken } });
         return {
           status: 403,
           body: { errors: [{ message: `costPerHr $${actualHourly}/hr exceeds grant; pod terminated`, extensions: { code: ext.json.code } }], data: { [field]: null } },
@@ -340,6 +360,7 @@ export function createRunpodProxy({
     store.upsertPod({
       pod_id: podData.id,
       hold_id: holdId,
+      hold_token: holdToken,
       session_id: id.sessionId,
       agent_id: id.agentId,
       principal_id: id.principalId,
@@ -390,7 +411,8 @@ export function createRunpodProxy({
           checkpoint_minor: delta,
           idempotency_key: `cp_${pod.pod_id}_${spent}`,
           settlement_ref: `runpod:${pod.pod_id}:uptime:${uptime}`,
-          delivery: "delivered"
+          delivery: "delivered",
+          hold_token: pod.hold_token
         }
       });
       if (cp.res.ok) {
@@ -408,7 +430,11 @@ export function createRunpodProxy({
 
     await authz(`/v1/holds/${pod.hold_id}/extend`, {
       method: "POST",
-      body: { additional_ttl_seconds: Math.min(600, Math.max(120, meterIntervalMs / 1000 * 12)), additional_minor: 0 }
+      body: {
+        additional_ttl_seconds: Math.min(600, Math.max(120, meterIntervalMs / 1000 * 12)),
+        additional_minor: 0,
+        hold_token: pod.hold_token
+      }
     }).catch(() => {});
 
     const latest = store.getPod(pod.pod_id);
@@ -569,7 +595,11 @@ export function createRunpodProxy({
         });
         const ext = await authz(`/v1/holds/${pod.hold_id}/extend`, {
           method: "POST",
-          body: { additional_ttl_seconds: Math.min(addSeconds, 86400), additional_minor: addMinor }
+          body: {
+            additional_ttl_seconds: Math.min(addSeconds, 86400),
+            additional_minor: addMinor,
+            hold_token: pod.hold_token
+          }
         });
         if (ext.res.ok) {
           store.updateMetering(podId, {
@@ -586,6 +616,7 @@ export function createRunpodProxy({
         const ops = detectGraphqlOperations(gqlBody.query || "");
         const launchOp = ops.find((o) => LAUNCH.has(o));
         const stopOp = ops.find((o) => STOP.has(o));
+        const isMutation = /\bmutation\b/i.test(gqlBody.query || "");
 
         if (launchOp) {
           const out = await handleLaunch(req, gqlBody, id);
@@ -603,6 +634,28 @@ export function createRunpodProxy({
             if (tracked && !tracked.hard_stopped) await finalizeStop(tracked, up.body);
           }
           return json(res, up.status, up.body, { "X-Agent-Decision": "allowed", "X-Purser-Stop": stopOp });
+        }
+
+        if (isMutation) {
+          const banned = ops.filter((o) => !LAUNCH.has(o) && !STOP.has(o));
+          if (banned.length) {
+            return json(res, 403, {
+              errors: [{
+                message: `GraphQL mutation not allowed through Purser: ${banned.join(", ")}`,
+                extensions: { code: "operation_not_allowed" }
+              }]
+            }, { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": "operation_not_allowed" });
+          }
+        }
+
+        if (ops.length > 0 && !ops.every((o) => READ_ALLOW.has(o))) {
+          const unknown = ops.filter((o) => !READ_ALLOW.has(o));
+          return json(res, 403, {
+            errors: [{
+              message: `GraphQL operation not allowlisted: ${unknown.join(", ")}`,
+              extensions: { code: "operation_not_allowed" }
+            }]
+          }, { "X-Agent-Decision": "refused", "X-Agent-Refusal-Code": "operation_not_allowed" });
         }
 
         const up = await upstream(key, gqlBody, req.headers["user-agent"]);

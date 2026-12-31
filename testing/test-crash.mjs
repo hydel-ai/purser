@@ -73,7 +73,11 @@ try {
         const c = await fetch(`${baseUrl}/v1/holds/${aj.hold_id}/commit`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ actual_minor: 60_000, settlement_ref: `tx_${i}` })
+          body: JSON.stringify({
+            actual_minor: 60_000,
+            settlement_ref: `tx_${i}`,
+            hold_token: aj.hold_token
+          })
         });
         if (c.status === 200) {
           confirmedCommits.push({ ik, hold_id: aj.hold_id, amount: 60_000 });
@@ -115,7 +119,7 @@ try {
   assert.equal(bAfter.scopes.session.committed_minor, b.scopes.session.committed_minor, "Replay after restart double-counted!");
 
   // 6. Verify receipt hash chain is 100% intact across crash + recovery
-  const { receipts } = await (await fetch(`${baseUrl}/v1/receipts`)).json();
+  const { receipts } = await (await fetch(`${baseUrl}/v1/receipts?session_id=${encodeURIComponent(sid)}`)).json();
   assert.ok(receipts.length >= confirmedCommits.length * 2);
   let prev = "0".repeat(64);
   for (let i = 0; i < receipts.length; i++) {

@@ -119,9 +119,27 @@ export function createAuthorizer({
     if (caller === "agent") return false;
     const authHeader = String(headers["authorization"] || "");
     const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    const tokenHeader = String(headers["x-purser-operator-token"] || headers["x-amf-operator-token"] || "").trim();
-    const provided = bearer || tokenHeader;
+    const tokenHeader = String(
+      headers["x-purser-operator-token"] || headers["x-amf-operator-token"] || headers["x-operator-token"] || ""
+    ).trim();
+    // Prefer dedicated operator headers so a pass-through provider Bearer cannot be confused.
+    const provided = tokenHeader || (bearer === operatorToken ? bearer : "");
     return provided.length > 0 && provided === operatorToken;
+  }
+
+  function assertHoldAccess(hold, reqBody = {}, headers = {}) {
+    if (checkOperatorAuth(headers)) return null;
+    const token = String(reqBody?.hold_token || headers["x-purser-hold-token"] || "").trim();
+    if (hold.hold_token && token && token === hold.hold_token) return null;
+    return makeRefusal(null, {
+      status: 403,
+      error: "forbidden",
+      code: "unauthorized_caller",
+      retry: "do_not_retry",
+      scope: "payment",
+      sessionId: hold.session_id,
+      message: "Hold mutation requires the hold_token from authorize (or operator credentials)."
+    });
   }
 
   async function expireStaleHolds(tx, nowMs, pendingExports) {
@@ -666,6 +684,7 @@ export function createAuthorizer({
         const expiresAtMs = nowMs + effectiveTtl * 1000;
         const allowanceExpiresAtMs = allowance_expires_at ? Date.parse(allowance_expires_at) : null;
         const hold_id = "hold_" + crypto.randomBytes(8).toString("hex");
+        const hold_token = crypto.randomBytes(24).toString("base64url");
 
         // Insert hold first so post-scopes reflect durable state
         await tx.run(`
@@ -673,13 +692,14 @@ export function createAuthorizer({
             hold_id, idempotency_key, action_hash, session_id, root_session_id,
             agent_id, principal_id, rail, payee, action_kind, purpose, granted_minor,
             asset, scale, fx_rate_num, fx_rate_den, status, created_at_ms, expires_at_ms,
-            allowance_expires_at_ms, updated_at_ms, response_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?, ?, '{}')
+            allowance_expires_at_ms, updated_at_ms, response_json, hold_token
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'held', ?, ?, ?, ?, '{}', ?)
         `, [
           hold_id, idempotency_key, action_hash, session_id, rootSessionId,
           agent_id, principal_id, rail, payee || null, action_kind, purpose, unitAmount,
           asset, conv.effectiveScale, conv.rateNum, conv.rateDen, nowMs, expiresAtMs,
-          Number.isFinite(allowanceExpiresAtMs) ? allowanceExpiresAtMs : null, nowMs
+          Number.isFinite(allowanceExpiresAtMs) ? allowanceExpiresAtMs : null, nowMs,
+          hold_token
         ]);
 
         const postScopes = await computeScopes(tx, { rootSessionId, agentId: agent_id, principalId: principal_id, rail, nowMs });
@@ -699,7 +719,7 @@ export function createAuthorizer({
         }
 
         const responseBody = {
-          hold_id, status: "held", idempotency_key, session_id, granted_minor: unitAmount,
+          hold_id, hold_token, status: "held", idempotency_key, session_id, granted_minor: unitAmount,
           asset: policy.unit_of_account, scale: policy.scale, expires_at: new Date(expiresAtMs).toISOString(),
           remaining: remAfter, budget_state: signals.budget_state, budget_low: signals.budget_low,
           runway_seconds: signals.runway_seconds, reserve_remaining_minor: signals.reserve_remaining_minor,
@@ -732,7 +752,7 @@ export function createAuthorizer({
     }
   }
 
-  async function extendHold(holdId, reqBody) {
+  async function extendHold(holdId, reqBody, headers = {}) {
     const nowMs = Date.now();
     if (!reqBody || typeof reqBody.additional_ttl_seconds !== "number" || !Number.isInteger(reqBody.additional_ttl_seconds) || reqBody.additional_ttl_seconds < 1) {
       return makeRefusal(null, { status: 400, error: "invalid_request", code: "do_not_retry", retry: "fix_request", scope: "payment", message: "additional_ttl_seconds must be a positive integer." });
@@ -747,6 +767,8 @@ export function createAuthorizer({
         await expireStaleHolds(tx, nowMs, pendingExports);
         const hold = await tx.get("SELECT * FROM holds WHERE hold_id = ?", [holdId]);
         if (!hold) return makeRefusal(null, { status: 404, error: "invalid_request", code: "invalid_state_transition", retry: "fix_request", scope: "payment", message: `Hold ${holdId} not found.` });
+        const denied = assertHoldAccess(hold, reqBody, headers);
+        if (denied) return denied;
         await tx.lockScopes([`session:${hold.root_session_id}`, `agent:${hold.agent_id}`, `principal:${hold.principal_id}`, `rail:${hold.rail}`, "org:global"]);
         if (hold.status !== "held") return makeRefusal(null, { status: 409, error: "conflict", code: "invalid_state_transition", retry: "do_not_retry", scope: "payment", sessionId: hold.session_id, message: `Cannot extend hold in state '${hold.status}'.` });
 
@@ -806,7 +828,7 @@ export function createAuthorizer({
     }
   }
 
-  async function checkpointHold(holdId, reqBody, headerIdemKey) {
+  async function checkpointHold(holdId, reqBody, headerIdemKey, headers = {}) {
     const nowMs = Date.now();
     if (!reqBody || typeof reqBody.checkpoint_minor !== "number" || !Number.isInteger(reqBody.checkpoint_minor) || reqBody.checkpoint_minor <= 0) {
       return makeRefusal(null, { status: 400, error: "invalid_request", code: "cost_unknown", retry: "fix_request", scope: "payment", message: "checkpoint_minor must be a positive integer." });
@@ -823,6 +845,8 @@ export function createAuthorizer({
         }
         const hold = await tx.get("SELECT * FROM holds WHERE hold_id = ?", [holdId]);
         if (!hold) return makeRefusal(null, { status: 404, error: "invalid_request", code: "invalid_state_transition", retry: "fix_request", scope: "payment", message: `Hold ${holdId} not found.` });
+        const denied = assertHoldAccess(hold, reqBody, headers);
+        if (denied) return denied;
         await tx.lockScopes([`session:${hold.root_session_id}`, `agent:${hold.agent_id}`, `principal:${hold.principal_id}`, `rail:${hold.rail}`, "org:global"]);
         if (hold.status !== "held") return makeRefusal(null, { status: 409, error: "conflict", code: "invalid_state_transition", retry: "do_not_retry", scope: "payment", sessionId: hold.session_id, message: `Cannot checkpoint hold in state '${hold.status}'.` });
 
@@ -882,7 +906,7 @@ export function createAuthorizer({
     }
   }
 
-  async function commitHold(holdId, reqBody) {
+  async function commitHold(holdId, reqBody, headers = {}) {
     const nowMs = Date.now();
     if (!reqBody || typeof reqBody.actual_minor !== "number" || !Number.isInteger(reqBody.actual_minor) || reqBody.actual_minor < 0) {
       return makeRefusal(null, { status: 400, error: "invalid_request", code: "cost_unknown", retry: "fix_request", scope: "payment", message: "actual_minor must be a non-negative integer." });
@@ -893,6 +917,8 @@ export function createAuthorizer({
         await expireStaleHolds(tx, nowMs, pendingExports);
         const hold = await tx.get("SELECT * FROM holds WHERE hold_id = ?", [holdId]);
         if (!hold) return makeRefusal(null, { status: 404, error: "invalid_request", code: "invalid_state_transition", retry: "fix_request", scope: "payment", message: `Hold ${holdId} not found.` });
+        const denied = assertHoldAccess(hold, reqBody, headers);
+        if (denied) return denied;
         await tx.lockScopes([`session:${hold.root_session_id}`, `agent:${hold.agent_id}`, `principal:${hold.principal_id}`, `rail:${hold.rail}`, "org:global"]);
 
         const conv = convertWithRate(reqBody.actual_minor, Number(hold.scale), policy.scale, Number(hold.fx_rate_num), Number(hold.fx_rate_den));
@@ -986,7 +1012,7 @@ export function createAuthorizer({
     }
   }
 
-  async function releaseHold(holdId, reqBody) {
+  async function releaseHold(holdId, reqBody, headers = {}) {
     const nowMs = Date.now();
     const pendingExports = [];
     try {
@@ -994,6 +1020,8 @@ export function createAuthorizer({
         await expireStaleHolds(tx, nowMs, pendingExports);
         const hold = await tx.get("SELECT * FROM holds WHERE hold_id = ?", [holdId]);
         if (!hold) return makeRefusal(null, { status: 404, error: "invalid_request", code: "invalid_state_transition", retry: "fix_request", scope: "payment", message: `Hold ${holdId} not found.` });
+        const denied = assertHoldAccess(hold, reqBody || {}, headers);
+        if (denied) return denied;
         await tx.lockScopes([`session:${hold.root_session_id}`, `agent:${hold.agent_id}`, `principal:${hold.principal_id}`, `rail:${hold.rail}`, "org:global"]);
         if (hold.status === "released") {
           return { status: 200, body: { hold_id: hold.hold_id, status: "released", released_minor: Number(hold.granted_minor) }, headers: { "X-Agent-Decision": "allowed" } };
@@ -1333,7 +1361,17 @@ export function createAuthorizer({
     return result;
   }
 
-  async function getReceipts(sessionId, filterAuthorizerId = instanceId) {
+  async function getReceipts(sessionId, filterAuthorizerId = instanceId, headers = {}) {
+    if (!sessionId && !checkOperatorAuth(headers)) {
+      return makeRefusal(null, {
+        status: 400,
+        error: "invalid_request",
+        code: "session_required",
+        retry: "fix_request",
+        scope: "session",
+        message: "session_id is required to list receipts."
+      });
+    }
     const rows = sessionId
       ? await storage.all("SELECT body_json FROM receipts WHERE session_id = ? AND authorizer_id = ? ORDER BY seq ASC", [sessionId, filterAuthorizerId])
       : await storage.all("SELECT body_json FROM receipts WHERE authorizer_id = ? ORDER BY seq ASC", [filterAuthorizerId]);
@@ -1379,13 +1417,13 @@ export function createAuthorizer({
       } else if (req.method === "POST" && url.pathname === "/v1/authorize") {
         out = await authorize(jsonBody, req.headers["idempotency-key"]);
       } else if (req.method === "POST" && /^\/v1\/holds\/[^/]+\/commit$/.test(url.pathname)) {
-        out = await commitHold(decodeURIComponent(url.pathname.split("/")[3]), jsonBody);
+        out = await commitHold(decodeURIComponent(url.pathname.split("/")[3]), jsonBody, req.headers);
       } else if (req.method === "POST" && /^\/v1\/holds\/[^/]+\/release$/.test(url.pathname)) {
-        out = await releaseHold(decodeURIComponent(url.pathname.split("/")[3]), jsonBody);
+        out = await releaseHold(decodeURIComponent(url.pathname.split("/")[3]), jsonBody, req.headers);
       } else if (req.method === "POST" && /^\/v1\/holds\/[^/]+\/extend$/.test(url.pathname)) {
-        out = await extendHold(decodeURIComponent(url.pathname.split("/")[3]), jsonBody);
+        out = await extendHold(decodeURIComponent(url.pathname.split("/")[3]), jsonBody, req.headers);
       } else if (req.method === "POST" && /^\/v1\/holds\/[^/]+\/checkpoint$/.test(url.pathname)) {
-        out = await checkpointHold(decodeURIComponent(url.pathname.split("/")[3]), jsonBody, req.headers["idempotency-key"]);
+        out = await checkpointHold(decodeURIComponent(url.pathname.split("/")[3]), jsonBody, req.headers["idempotency-key"], req.headers);
       } else if (req.method === "POST" && url.pathname === "/v1/report") {
         out = await reportSpend(jsonBody, req.headers["idempotency-key"]);
       } else if (req.method === "POST" && url.pathname === "/v1/refunds") {
@@ -1399,7 +1437,7 @@ export function createAuthorizer({
       } else if (req.method === "GET" && /^\/v1\/sessions\/[^/]+\/budget$/.test(url.pathname)) {
         out = await getSessionBudget(decodeURIComponent(url.pathname.split("/")[3]), url.searchParams);
       } else if (req.method === "GET" && url.pathname === "/v1/receipts") {
-        out = await getReceipts(url.searchParams.get("session_id"), url.searchParams.get("authorizer_id") || instanceId);
+        out = await getReceipts(url.searchParams.get("session_id"), url.searchParams.get("authorizer_id") || instanceId, req.headers);
       } else if (req.method === "GET" && url.pathname === "/v1/alerts") {
         out = await getAlerts(url.searchParams.get("session_id"));
       } else {

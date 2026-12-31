@@ -9,6 +9,7 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS tracked_pods (
     pod_id TEXT PRIMARY KEY,
     hold_id TEXT NOT NULL,
+    hold_token TEXT,
     session_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
     principal_id TEXT NOT NULL,
@@ -61,24 +62,30 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
   db.exec(SCHEMA);
+  try {
+    db.exec("ALTER TABLE tracked_pods ADD COLUMN hold_token TEXT");
+  } catch {
+    /* already present */
+  }
 
   function upsertPod(row) {
     const now = Date.now();
     db.prepare(`
       INSERT INTO tracked_pods (
-        pod_id, hold_id, session_id, agent_id, principal_id,
+        pod_id, hold_id, hold_token, session_id, agent_id, principal_id,
         cost_per_hr, estimated_cost_per_hr, granted_minor, checkpointed_minor,
         max_duration_seconds, started_at_ms, last_metered_at_ms, last_uptime_seconds,
         desired_status, gpu_type_id, hard_stop_action, budget_state,
         balance_floor_minor, metadata_json, updated_at_ms
       ) VALUES (
-        @pod_id, @hold_id, @session_id, @agent_id, @principal_id,
+        @pod_id, @hold_id, @hold_token, @session_id, @agent_id, @principal_id,
         @cost_per_hr, @estimated_cost_per_hr, @granted_minor, @checkpointed_minor,
         @max_duration_seconds, @started_at_ms, @last_metered_at_ms, @last_uptime_seconds,
         @desired_status, @gpu_type_id, @hard_stop_action, @budget_state,
         @balance_floor_minor, @metadata_json, @updated_at_ms
       )
       ON CONFLICT(pod_id) DO UPDATE SET
+        hold_token=COALESCE(excluded.hold_token, tracked_pods.hold_token),
         cost_per_hr=excluded.cost_per_hr, granted_minor=excluded.granted_minor,
         checkpointed_minor=excluded.checkpointed_minor, last_metered_at_ms=excluded.last_metered_at_ms,
         last_uptime_seconds=excluded.last_uptime_seconds, desired_status=excluded.desired_status,
@@ -88,6 +95,7 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     `).run({
       pod_id: row.pod_id,
       hold_id: row.hold_id,
+      hold_token: row.hold_token || null,
       session_id: row.session_id,
       agent_id: row.agent_id,
       principal_id: row.principal_id,

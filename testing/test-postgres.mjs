@@ -87,7 +87,9 @@ try {
 
   // Verify distinct, unbroken per-authorizer_id receipt chains on both nodes
   for (const [nodePort, aid] of [[18791, "authz_pg_node_1"], [18792, "authz_pg_node_2"]]) {
-    const rRes = await fetch(`http://127.0.0.1:${nodePort}/v1/receipts`);
+    const rRes = await fetch(`http://127.0.0.1:${nodePort}/v1/receipts`, {
+      headers: { Authorization: "Bearer purser_operator_dev_token" }
+    });
     const { receipts } = await rRes.json();
     assert.ok(receipts.length >= 20, `Expected >=20 receipts on ${aid}, got ${receipts.length}`);
     let prev = "0".repeat(64);
