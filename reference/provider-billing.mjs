@@ -83,7 +83,10 @@ export function validateBillingRecords({
   let totalUsd = 0;
   let timeBilledMs = 0;
   for (const r of records) {
-    if (r?.podId != null && !wanted.has(r.podId)) {
+    if (r?.podId == null || r.podId === "") {
+      return { ok: false, retry: false, reason: "billing_missing_record_pod_id", totalUsd: null };
+    }
+    if (!wanted.has(r.podId)) {
       return { ok: false, retry: false, reason: "billing_pod_id_mismatch", totalUsd: null };
     }
     if (typeof r.totalAmount === "number") {
@@ -197,7 +200,12 @@ export function attributeProviderCharge({
   };
 }
 
-/** True-up over hold/budget tolerance → unreconciled rather than posting a huge adjustment. */
+/**
+ * True-up over hold/budget tolerance → unreconciled rather than posting a huge adjustment.
+ * Default maxDeltaRatio=2 means a positive delta may be at most 2× max(granted, metered);
+ * larger swings are treated as attribution failure (fail closed). Override via
+ * PURSER_RUNPOD_TRUEUP_MAX_RATIO / trueUpMaxDeltaRatio, or an absolute maxDeltaMinor.
+ */
 export function isImplausibleTrueUp({
   deltaMinor,
   meteredMinor,

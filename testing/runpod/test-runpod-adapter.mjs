@@ -13,6 +13,8 @@ import {
 import {
   attributeProviderCharge, validateBillingRecords, isImplausibleTrueUp
 } from "../../reference/provider-billing.mjs";
+import { createRunpodStore } from "../../reference/runpod-store.mjs";
+import { DatabaseSync } from "node:sqlite";
 import { createMockRunpod, validateRunpodQuery, mockStorageHourly } from "./mock-runpod.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
@@ -879,7 +881,7 @@ await test("billing1: pass-through retains key until settle (no runpodKey)", asy
   } finally { await ctx.cleanup(); }
 });
 
-await test("billing2: reused session settles each pod once", async () => {
+await test("billing2: reused session settles each pod once (keyless)", async () => {
   let now = 3_000_000;
   const ctx = await setup({
     sessionBudgetMinor: 50_000_000,
@@ -887,7 +889,6 @@ await test("billing2: reused session settles each pod once", async () => {
     mockOpts: { nowFn: () => now, autoUptime: false, settlementLagMs: 0, initialBalanceUsd: 80 }
   });
   try {
-    // Disable billing API to exercise balance path per pod.
     ctx.proxy.billing.fetchPodCharges = async () => ({ ok: false, totalUsd: null, error: "forced" });
     const a = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
       idem: "reuse_a", session: "sess_reuse"
@@ -897,7 +898,8 @@ await test("billing2: reused session settles each pod once", async () => {
     now += 600_000;
     await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podA), "test-runpod-key", "test", "operator_kill");
     now += 10;
-    await ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    // Keyless background path — retained pass-through key only.
+    await ctx.proxy.meterOnce();
     const sA = ctx.proxy.store.getSettlementByPodId(podA);
     assert.equal(sA.status, "reconciled");
     assert.deepEqual(sA.podIds, [podA]);
@@ -911,17 +913,16 @@ await test("billing2: reused session settles each pod once", async () => {
     now += 600_000;
     await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podB), "test-runpod-key", "test", "operator_kill");
     now += 10;
-    await ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    await ctx.proxy.meterOnce();
     const sB = ctx.proxy.store.getSettlementByPodId(podB);
     assert.equal(sB.status, "reconciled");
     assert.deepEqual(sB.podIds, [podB]);
-    // Must not re-include pod A or stack both deltas into B.
     assert.ok(!sB.podIds.includes(podA));
     assert.equal(ctx.proxy.store.getSettlementByPodId(podA).deltaMinor, deltaA);
   } finally { await ctx.cleanup(); }
 });
 
-await test("billing3: foreign/other-session overlap → unreconciled without billing", async () => {
+await test("billing3: foreign poll overlap → unreconciled without billing", async () => {
   let now = 4_000_000;
   const ctx = await setup({
     sessionBudgetMinor: 50_000_000,
@@ -942,7 +943,7 @@ await test("billing3: foreign/other-session overlap → unreconciled without bil
     now += 600_000;
     await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podId), "test-runpod-key", "test", "operator_kill");
     now += 10;
-    await ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    await ctx.proxy.meterOnce();
     const settled = ctx.proxy.store.getSettlementByPodId(podId);
     assert.equal(settled.status, "unreconciled");
     assert.equal(settled.reason, "foreign_pods_in_window");
@@ -951,6 +952,43 @@ await test("billing3: foreign/other-session overlap → unreconciled without bil
       meteredMinor: 1000, foreignPodsObserved: true,
       balanceBeforeUsd: 40, balanceAfterUsd: 39.5
     }).reason, "foreign_pods_in_window");
+  } finally { await ctx.cleanup(); }
+});
+
+await test("billing3b: pod B in A's settlement lag → both unreconciled (keyless, no billing)", async () => {
+  let now = 4_500_000;
+  const lag = 60_000;
+  const ctx = await setup({
+    sessionBudgetMinor: 50_000_000,
+    proxyOpts: { nowFn: () => now, settlementLagMs: lag, maxConcurrentPods: 1 },
+    mockOpts: { nowFn: () => now, autoUptime: false, settlementLagMs: 0, initialBalanceUsd: 50 }
+  });
+  try {
+    ctx.proxy.billing.fetchPodCharges = async () => ({ ok: false, totalUsd: null, error: "http_403" });
+    const a = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "lag_a", session: "sess_lag_a"
+    });
+    const podA = a.json.data.podFindAndDeployOnDemand.id;
+    ctx.mock.setUptime(podA, 60);
+    now += 60_000;
+    await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podA), "test-runpod-key", "test", "operator_kill");
+    // No poll: B starts+stops inside A's settlement lag window.
+    const b = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "lag_b", session: "sess_lag_b", principal: "user_bob"
+    });
+    const podB = b.json.data.podFindAndDeployOnDemand.id;
+    assert.ok(ctx.proxy.store.getSettlementByPodId(podA).foreignPodIds.includes(podB));
+    ctx.mock.setUptime(podB, 120);
+    now += 120_000;
+    await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podB), "test-runpod-key", "test", "operator_kill");
+    now += lag + 1;
+    await ctx.proxy.meterOnce();
+    const sA = ctx.proxy.store.getSettlementByPodId(podA);
+    const sB = ctx.proxy.store.getSettlementByPodId(podB);
+    assert.equal(sA.status, "unreconciled", JSON.stringify(sA));
+    assert.equal(sA.reason, "foreign_pods_in_window");
+    assert.equal(sB.status, "unreconciled", JSON.stringify(sB));
+    assert.equal(sB.reason, "foreign_pods_in_window");
   } finally { await ctx.cleanup(); }
 });
 
@@ -987,11 +1025,8 @@ await test("billing4: billing timeout does not block wall-time stop", async () =
     ctx.mock.setUptime(podB, 0);
     now += 150_000; // past maxDurationSeconds=100
 
-    const meterP = ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
-    // While billing hangs, wall-time stop for B must still complete (settlement is outside lock).
+    const meterP = ctx.proxy.meterOnce();
     await new Promise((r) => setTimeout(r, 30));
-    // Advance and meter again without waiting on hung settle — start a parallel enforcement tick:
-    // first meterOnce's lock section should have finished; pod B should be hard-stopped.
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(ctx.proxy.store.getPod(podB).hard_stopped, true);
     releaseBilling();
@@ -999,7 +1034,7 @@ await test("billing4: billing timeout does not block wall-time stop", async () =
   } finally { await ctx.cleanup(); }
 });
 
-await test("billing5: failed report stays report_pending and retries", async () => {
+await test("billing5: failed report stays report_pending and retries (keyless)", async () => {
   let now = 6_000_000;
   let failReport = true;
   let reportCalls = 0;
@@ -1029,16 +1064,16 @@ await test("billing5: failed report stays report_pending and retries", async () 
     now += 600_000;
     await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podId), "test-runpod-key", "test", "operator_kill");
     now += 10;
-    await ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    await ctx.proxy.meterOnce();
     assert.equal(ctx.proxy.store.getSettlementByPodId(podId).status, "report_pending");
     failReport = false;
-    await ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    await ctx.proxy.meterOnce();
     assert.equal(ctx.proxy.store.getSettlementByPodId(podId).status, "reconciled");
     assert.ok(reportCalls >= 2);
   } finally { await ctx.cleanup(); }
 });
 
-await test("billing6: partial/negative billing not finalized", async () => {
+await test("billing6: partial/negative/missing-podId billing not finalized", async () => {
   assert.equal(validateBillingRecords({
     records: [{ podId: "p1", totalAmount: 0.35, timeBilledMs: 1_000 }],
     podIds: ["p1"], startedAtMs: 0, stoppedAtMs: 1_800_000
@@ -1051,6 +1086,10 @@ await test("billing6: partial/negative billing not finalized", async () => {
     records: [{ podId: "p1", totalAmount: -1, timeBilledMs: 1_800_000 }],
     podIds: ["p1"], startedAtMs: 0, stoppedAtMs: 1_800_000
   }).reason, "billing_negative_or_invalid_amount");
+  assert.equal(validateBillingRecords({
+    records: [{ totalAmount: 1, timeBilledMs: 1_800_000 }],
+    podIds: ["p1"], startedAtMs: 0, stoppedAtMs: 1_800_000
+  }).reason, "billing_missing_record_pod_id");
 
   let now = 7_000_000;
   const ctx = await setup({
@@ -1071,10 +1110,9 @@ await test("billing6: partial/negative billing not finalized", async () => {
       totalUsd: 0.35,
       records: [{ podId, totalAmount: 0.35, timeBilledMs: 1_000 }]
     });
-    // Also block balance so we don't silently reconcile via delta.
     ctx.mock.setBalance(50);
     now += 10;
-    await ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    await ctx.proxy.meterOnce();
     assert.equal(ctx.proxy.store.getSettlementByPodId(podId).status, "pending");
   } finally { await ctx.cleanup(); }
 });
@@ -1106,11 +1144,214 @@ await test("billing7: implausible true-up unreconciled; enforce after true-up", 
       records: [{ podId, totalAmount: 1000, timeBilledMs: 60_000 }]
     });
     now += 10;
-    await ctx.proxy.meterOnce({ runpodKey: "test-runpod-key" });
+    await ctx.proxy.meterOnce();
     const settled = ctx.proxy.store.getSettlementByPodId(podId);
     assert.equal(settled.status, "unreconciled");
     assert.equal(settled.reason, "true_up_exceeds_hold_tolerance");
   } finally { await ctx.cleanup(); }
+});
+
+await test("billing7b: positive true-up immediately hard-stops sibling", async () => {
+  let now = 8_500_000;
+  const ctx = await setup({
+    sessionBudgetMinor: 800_000,
+    proxyOpts: {
+      nowFn: () => now, settlementLagMs: 1, trueUpMaxDeltaRatio: 50,
+      maxConcurrentPods: 2, maxDurationSeconds: 60
+    },
+    mockOpts: { nowFn: () => now, autoUptime: false, settlementLagMs: 0, initialBalanceUsd: 50 }
+  });
+  try {
+    const a = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "sib_a", session: "sess_sib"
+    });
+    assert.equal(a.headers.get("x-agent-decision"), "allowed", JSON.stringify(a.json));
+    const podA = a.json.data.podFindAndDeployOnDemand.id;
+    const b = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "sib_b", session: "sess_sib"
+    });
+    assert.equal(b.headers.get("x-agent-decision"), "allowed", JSON.stringify(b.json));
+    const podB = b.json.data.podFindAndDeployOnDemand.id;
+    ctx.mock.setUptime(podA, 1);
+    now += 1_000;
+    await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podA), "test-runpod-key", "test", "operator_kill");
+    // Plausible true-up that still blows the shared session budget.
+    ctx.proxy.billing.fetchPodCharges = async () => ({
+      ok: true,
+      totalUsd: 1.0,
+      records: [{ podId: podA, totalAmount: 1.0, timeBilledMs: 1_000 }]
+    });
+    now += 10;
+    await ctx.proxy.meterOnce();
+    assert.equal(ctx.proxy.store.getSettlementByPodId(podA).status, "reconciled",
+      JSON.stringify(ctx.proxy.store.getSettlementByPodId(podA)));
+    assert.equal(ctx.proxy.store.getPod(podB).hard_stopped, true);
+  } finally { await ctx.cleanup(); }
+});
+
+await test("billing8a: settlement max age → unreconciled and drops key", async () => {
+  let now = 10_000_000;
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    proxyOpts: { nowFn: () => now, settlementLagMs: 1, settlementMaxAgeMs: 5_000 },
+    mockOpts: { nowFn: () => now, autoUptime: false, settlementLagMs: 0, initialBalanceUsd: 50 }
+  });
+  try {
+    const launch = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "maxage", session: "sess_maxage"
+    });
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    ctx.mock.setUptime(podId, 60);
+    now += 60_000;
+    await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podId), "test-runpod-key", "test", "operator_kill");
+    ctx.proxy.billing.fetchPodCharges = async () => ({
+      ok: true, totalUsd: 0.01, records: [{ podId, totalAmount: 0.01, timeBilledMs: 1 }],
+      timedOut: false
+    });
+    now += 10;
+    await ctx.proxy.meterOnce();
+    assert.equal(ctx.proxy.store.getSettlementByPodId(podId).status, "pending");
+    assert.equal(ctx.proxy.hasPodApiKey(podId), true);
+    now += 5_000;
+    await ctx.proxy.meterOnce();
+    const row = ctx.proxy.store.getSettlementByPodId(podId);
+    assert.equal(row.status, "unreconciled");
+    assert.equal(row.reason, "settlement_max_age");
+    assert.equal(ctx.proxy.hasPodApiKey(podId), false);
+  } finally { await ctx.cleanup(); }
+});
+
+await test("billing8b: overlapping ticks claim settlement once", async () => {
+  let now = 11_000_000;
+  let reportCalls = 0;
+  let releaseReport;
+  const gate = new Promise((r) => { releaseReport = r; });
+  const origFetch = globalThis.fetch;
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    proxyOpts: {
+      nowFn: () => now,
+      settlementLagMs: 1,
+      fetchImpl: async (url, opts) => {
+        if (String(url).includes("/v1/report")) {
+          reportCalls += 1;
+          await gate;
+        }
+        return origFetch(url, opts);
+      }
+    },
+    mockOpts: { nowFn: () => now, autoUptime: false, settlementLagMs: 0, initialBalanceUsd: 50 }
+  });
+  try {
+    const launch = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "claim1", session: "sess_claim"
+    });
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    ctx.mock.setUptime(podId, 60);
+    now += 60_000;
+    await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podId), "test-runpod-key", "test", "operator_kill");
+    now += 10;
+    const p1 = ctx.proxy.processBillingSettlements();
+    const p2 = ctx.proxy.processBillingSettlements();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(reportCalls, 1, "second tick must not double-report");
+    releaseReport();
+    await Promise.all([p1, p2]);
+    assert.equal(reportCalls, 1);
+    assert.equal(ctx.proxy.store.getSettlementByPodId(podId).status, "reconciled");
+  } finally { await ctx.cleanup(); }
+});
+
+await test("billing8c: settlement does not use another pod's retained key", async () => {
+  let now = 12_000_000;
+  const ctx = await setup({
+    sessionBudgetMinor: 50_000_000,
+    proxyOpts: { nowFn: () => now, settlementLagMs: 1, maxConcurrentPods: 2, settlementKeyDeadlineMs: 60_000 },
+    mockOpts: { nowFn: () => now, autoUptime: false, settlementLagMs: 0, initialBalanceUsd: 50 }
+  });
+  try {
+    ctx.proxy.billing.fetchPodCharges = async () => ({ ok: false, totalUsd: null, error: "http_403" });
+    const a = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "key_a", session: "sess_key_a"
+    });
+    const podA = a.json.data.podFindAndDeployOnDemand.id;
+    ctx.mock.setUptime(podA, 30);
+    now += 30_000;
+    await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podA), "test-runpod-key", "test", "operator_kill");
+    // Mark A foreign so it will not reconcile via balance; keep its key.
+    ctx.proxy.store.updateBillingSettlement(
+      ctx.proxy.store.getSettlementByPodId(podA).settlementId,
+      { foreignPodIds: ["foreign"] }
+    );
+
+    const b = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "key_b", session: "sess_key_b", principal: "user_bob"
+    });
+    const podB = b.json.data.podFindAndDeployOnDemand.id;
+    ctx.mock.setUptime(podB, 30);
+    now += 30_000;
+    await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podB), "test-runpod-key", "test", "operator_kill");
+    // Only A retains a key; B's key cleared — must not settle B with A's key.
+    ctx.proxy.setPodApiKey(podB, null);
+    assert.equal(ctx.proxy.hasPodApiKey(podA), true);
+    assert.equal(ctx.proxy.hasPodApiKey(podB), false);
+    now += 10;
+    await ctx.proxy.meterOnce();
+    assert.equal(ctx.proxy.store.getSettlementByPodId(podB).status, "pending");
+    now += 60_000;
+    await ctx.proxy.meterOnce();
+    assert.equal(ctx.proxy.store.getSettlementByPodId(podB).status, "unreconciled");
+    assert.equal(ctx.proxy.store.getSettlementByPodId(podB).reason, "missing_runpod_api_key");
+  } finally { await ctx.cleanup(); }
+});
+
+await test("billing8f: a9faa81 sqlite upgrades when pod_id column missing", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "purser-upgrade-"));
+  const dbPath = path.join(dir, "old.sqlite");
+  const old = new DatabaseSync(dbPath);
+  old.exec(`
+    CREATE TABLE billing_settlements (
+      settlement_id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      principal_id TEXT NOT NULL,
+      pod_ids_json TEXT NOT NULL,
+      metered_minor INTEGER NOT NULL,
+      balance_before_usd REAL,
+      started_at_ms INTEGER NOT NULL,
+      stopped_at_ms INTEGER NOT NULL,
+      settle_after_ms INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      reason TEXT,
+      provider_minor INTEGER,
+      delta_minor INTEGER,
+      source TEXT,
+      receipt_decision TEXT,
+      updated_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX idx_settlements_pending ON billing_settlements(status, settle_after_ms);
+  `);
+  old.prepare(`
+    INSERT INTO billing_settlements (
+      settlement_id, session_id, agent_id, principal_id, pod_ids_json, metered_minor,
+      started_at_ms, stopped_at_ms, settle_after_ms, status, updated_at_ms
+    ) VALUES ('s1', 'sess', 'agent', 'p', '["pod_old"]', 1, 1, 2, 3, 'pending', 4)
+  `).run();
+  old.close();
+
+  const store = createRunpodStore({ dbPath });
+  try {
+    const row = store.getBillingSettlement("s1");
+    assert.ok(row);
+    assert.equal(row.podId, "pod_old");
+    store.claimBillingSettlement("s1");
+  } finally {
+    store.close();
+    for (const p of [dbPath, dbPath + "-wal", dbPath + "-shm"]) {
+      try { fs.unlinkSync(p); } catch {}
+    }
+    try { fs.rmdirSync(dir); } catch {}
+  }
 });
 
 await test("billing: spend_rate_divergence signal", async () => {

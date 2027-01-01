@@ -101,8 +101,7 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS idx_settlements_pending
     ON billing_settlements(status, settle_after_ms);
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_settlements_pod
-    ON billing_settlements(pod_id) WHERE pod_id IS NOT NULL;
+  -- idx_settlements_pod is created after migrations so a9faa81 DBs (no pod_id) can upgrade.
 `
 
 function hydrate(row) {
@@ -125,6 +124,7 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
   } catch {
     /* already present */
   }
+  // Migrations MUST run before indexes that reference new columns (a9faa81 lacked pod_id).
   for (const col of [
     "ALTER TABLE billing_settlements ADD COLUMN pod_id TEXT",
     "ALTER TABLE billing_settlements ADD COLUMN granted_minor INTEGER",
@@ -138,6 +138,16 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
   try {
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_settlements_pod ON billing_settlements(pod_id) WHERE pod_id IS NOT NULL");
   } catch { /* already present */ }
+  // Crash recovery: mid-flight claims become retryable.
+  try {
+    db.exec(`
+      UPDATE billing_settlements SET status = CASE
+        WHEN receipt_decision IS NOT NULL AND receipt_decision != '' THEN 'report_pending'
+        ELSE 'pending'
+      END
+      WHERE status = 'settling'
+    `);
+  } catch { /* table may be brand new without rows */ }
 
   function mapSettlement(r) {
     if (!r) return null;
@@ -427,13 +437,26 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
   }
 
   function listOpenSettlements({ dueBeforeMs } = {}) {
-    let sql = "SELECT * FROM billing_settlements WHERE status IN ('pending', 'report_pending')";
+    let sql = "SELECT * FROM billing_settlements WHERE status IN ('pending', 'report_pending', 'settling')";
     const params = [];
     if (dueBeforeMs != null) {
-      sql += " AND (status = 'report_pending' OR settle_after_ms <= ?)";
+      sql += " AND (status IN ('report_pending', 'settling') OR settle_after_ms <= ?)";
       params.push(dueBeforeMs);
     }
     return db.prepare(sql + " ORDER BY settle_after_ms ASC").all(...params).map(mapSettlement);
+  }
+
+  /** Atomic claim so overlapping meter ticks cannot settle the same row twice. */
+  function claimBillingSettlement(settlementId) {
+    const cur = getBillingSettlement(settlementId);
+    if (!cur || !["pending", "report_pending", "settling"].includes(cur.status)) return null;
+    const r = db.prepare(`
+      UPDATE billing_settlements
+      SET status = 'settling', updated_at_ms = ?
+      WHERE settlement_id = ? AND status IN ('pending', 'report_pending')
+    `).run(Date.now(), settlementId);
+    if (r.changes === 0) return null;
+    return { ...cur, priorStatus: cur.status, status: "settling" };
   }
 
   function listPendingSettlements(opts = {}) {
@@ -509,6 +532,7 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     upsertBillingSettlement,
     listPendingSettlements,
     listOpenSettlements,
+    claimBillingSettlement,
     getBillingSettlement,
     getSettlementByPodId,
     updateBillingSettlement,

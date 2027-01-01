@@ -73,7 +73,7 @@ Default is `$20 / session` in `examples/policy-default.json` (`defaults.per_sess
 | `PURSER_RUNPOD_MAX_CONCURRENT` | Max concurrent pods per principal / account |
 | `PURSER_RUNPOD_SETTLEMENT_LAG_MS` | Wait after stop before billing true-up (default 5 min) |
 
-**RunPod billing scope:** Per-pod reconciliation uses `GET /v2/billing/pods` and needs a key with **`billing:read`**. Without it (HTTP 403), Purser falls back to an attributable `clientBalance` delta when no other pods overlapped the window. Network volumes and serverless spend are invisible to balance attribution — those cases stay `billing_unreconciled` rather than guessing.
+**RunPod billing scope:** Per-pod reconciliation uses `GET /v2/billing/pods` and needs a key with **`billing:read`**. Without it (HTTP 403), Purser falls back to a `clientBalance` delta only when no other pod/session overlapped the baseline→settlement window (including pods launched during settlement lag). Network volumes and serverless spend are **not detected** by that check — balance-delta true-ups can mis-attribute if they ran; prefer a `billing:read` key.
 
 ---
 
