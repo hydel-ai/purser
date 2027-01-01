@@ -711,181 +711,192 @@ export function createRunpodProxy({
   async function settleOne(row, key, userAgent) {
     const claimed = store.claimBillingSettlement(row.settlementId);
     if (!claimed) return;
-    row = { ...row, ...claimed, status: claimed.priorStatus };
+    const priorStatus = claimed.priorStatus;
+    row = { ...row, ...claimed, status: priorStatus, priorStatus };
 
-    const finishUnreconciled = async (reason, extra = {}) => {
-      const attr = {
-        status: "unreconciled",
-        providerMinor: extra.providerMinor ?? null,
-        meteredMinor: row.meteredMinor,
-        deltaMinor: extra.deltaMinor ?? null,
-        reason,
-        source: null
+    try {
+      const finishUnreconciled = async (reason, extra = {}) => {
+        const attr = {
+          status: "unreconciled",
+          providerMinor: extra.providerMinor ?? null,
+          meteredMinor: row.meteredMinor,
+          deltaMinor: extra.deltaMinor ?? null,
+          reason,
+          source: null
+        };
+        store.updateBillingSettlement(row.settlementId, {
+          status: "report_pending",
+          reason: attr.reason,
+          receiptDecision: "billing_unreconciled",
+          providerMinor: attr.providerMinor,
+          deltaMinor: attr.deltaMinor,
+          source: null,
+          ...extra.fields
+        });
+        const posted = await emitSettlementReceipt(row, attr);
+        if (!posted) return;
+        await finalizeSettlement(row, attr);
       };
+
+      // Durable outbox: retry computed report forever with the same payload (no max-age rewrite).
+      if (priorStatus === "report_pending") {
+        const attr = {
+          status: row.receiptDecision === "billing_unreconciled" ? "unreconciled" : "reconciled",
+          providerMinor: row.providerMinor,
+          meteredMinor: row.meteredMinor,
+          deltaMinor: row.deltaMinor,
+          reason: row.reason,
+          source: row.source
+        };
+        const posted = await emitSettlementReceipt(row, attr);
+        if (!posted) {
+          store.updateBillingSettlement(row.settlementId, { status: "report_pending" });
+          return;
+        }
+        await finalizeSettlement(row, attr);
+        return;
+      }
+
+      // Max age only for still-pending (uncomputed) settlements.
+      if (settlementMaxAgeMs > 0 && nowFn() - row.stoppedAtMs >= settlementMaxAgeMs) {
+        await finishUnreconciled("settlement_max_age");
+        return;
+      }
+
+      if (!key) {
+        if (row.keyDeadlineMs != null && nowFn() >= row.keyDeadlineMs) {
+          await finishUnreconciled("missing_runpod_api_key");
+        } else {
+          await releaseClaimToPending(row.settlementId);
+        }
+        return;
+      }
+
+      let billingTotalUsd = null;
+      let billingApiOk = false;
+      if (key) {
+        const billed = await billing.fetchPodCharges({
+          apiKey: key,
+          podIds: [row.podId || row.podIds?.[0]].filter(Boolean),
+          startTime: row.startedAtMs - 60_000,
+          endTime: nowFn() + 60_000,
+          bucketSize: "hour",
+          timeoutMs: upstreamTimeoutMs
+        });
+        if (billed.ok) {
+          const v = (billing.validateBillingRecords || validateBillingRecords)({
+            records: billed.records || [],
+            podIds: [row.podId || row.podIds?.[0]].filter(Boolean),
+            startedAtMs: row.startedAtMs,
+            stoppedAtMs: row.stoppedAtMs
+          });
+          if (v.ok) {
+            billingApiOk = true;
+            billingTotalUsd = v.totalUsd;
+          } else if (v.retry) {
+            await releaseClaimToPending(row.settlementId);
+            return;
+          } else {
+            await finishUnreconciled(v.reason);
+            return;
+          }
+        } else if (billed.timedOut) {
+          await releaseClaimToPending(row.settlementId);
+          return;
+        }
+        // http_403 / other failures fall through to balance delta.
+      }
+
+      let balanceAfterUsd = null;
+      const up = await fetchMyselfPods(key, userAgent);
+      if (podsListKnown(up)) {
+        const myself = up.body.data.myself;
+        if (typeof myself.clientBalance === "number") balanceAfterUsd = myself.clientBalance;
+        noteObservedRemotePods(myself.pods, { forPodId: row.podId });
+        row = { ...row, ...(store.getBillingSettlement(row.settlementId) || {}), priorStatus };
+      } else if (!billingApiOk) {
+        await releaseClaimToPending(row.settlementId);
+        return;
+      }
+
+      // Balance window = baseline → settlement now (not merely pod run interval).
+      const settleNow = nowFn();
+      const overlapForeign = overlappingTrackedForeignIds(
+        row.podId, row.sessionId, row.startedAtMs, settleNow
+      );
+      const foreignPodsObserved = mergeForeignIds(row.foreignPodIds, overlapForeign).length > 0
+        || (row.launchRemoteIds || []).some((id) => id && id !== row.podId);
+
+      if (foreignPodsObserved && !billingApiOk) {
+        store.updateBillingSettlement(row.settlementId, {
+          foreignPodIds: mergeForeignIds(row.foreignPodIds, overlapForeign)
+        });
+      }
+
+      // Settlement lag: charge not visible yet and balance unchanged → retry later.
+      if (
+        !billingApiOk
+        && !foreignPodsObserved
+        && typeof row.balanceBeforeUsd === "number"
+        && typeof balanceAfterUsd === "number"
+        && Math.abs(row.balanceBeforeUsd - balanceAfterUsd) < 1e-9
+        && row.meteredMinor > 0
+      ) {
+        await releaseClaimToPending(row.settlementId);
+        return;
+      }
+
+      let attr = billing.attributeCharge({
+        meteredMinor: row.meteredMinor,
+        billingTotalUsd,
+        billingApiOk,
+        balanceBeforeUsd: row.balanceBeforeUsd,
+        balanceAfterUsd,
+        foreignPodsObserved
+      });
+
+      if (attr.status === "reconciled") {
+        const check = isImplausibleTrueUp({
+          deltaMinor: attr.deltaMinor,
+          meteredMinor: row.meteredMinor,
+          grantedMinor: row.grantedMinor,
+          maxDeltaRatio: trueUpMaxDeltaRatio,
+          maxDeltaMinor: trueUpMaxDeltaMinor
+        });
+        if (check.implausible) {
+          attr = {
+            status: "unreconciled",
+            providerMinor: attr.providerMinor,
+            meteredMinor: row.meteredMinor,
+            deltaMinor: attr.deltaMinor,
+            reason: check.reason,
+            source: null
+          };
+        }
+      }
+
+      const decision = attr.status === "reconciled" ? "billing_true_up" : "billing_unreconciled";
       store.updateBillingSettlement(row.settlementId, {
         status: "report_pending",
         reason: attr.reason,
-        receiptDecision: "billing_unreconciled",
         providerMinor: attr.providerMinor,
         deltaMinor: attr.deltaMinor,
-        source: null,
-        ...extra.fields
+        source: attr.source,
+        receiptDecision: decision,
+        foreignPodIds: mergeForeignIds(row.foreignPodIds, overlapForeign)
       });
       const posted = await emitSettlementReceipt(row, attr);
       if (!posted) return;
       await finalizeSettlement(row, attr);
-    };
-
-    // Max age: incomplete/timeout retries must not retain keys forever.
-    if (settlementMaxAgeMs > 0 && nowFn() - row.stoppedAtMs >= settlementMaxAgeMs) {
-      await finishUnreconciled("settlement_max_age");
-      return;
-    }
-
-    // Durable outbox: retry report without recomputing attribution.
-    if (row.priorStatus === "report_pending" || row.status === "report_pending") {
-      const attr = {
-        status: row.receiptDecision === "billing_unreconciled" ? "unreconciled" : "reconciled",
-        providerMinor: row.providerMinor,
-        meteredMinor: row.meteredMinor,
-        deltaMinor: row.deltaMinor,
-        reason: row.reason,
-        source: row.source
-      };
-      const posted = await emitSettlementReceipt(row, attr);
-      if (!posted) {
-        store.updateBillingSettlement(row.settlementId, { status: "report_pending" });
-        return;
-      }
-      await finalizeSettlement(row, attr);
-      return;
-    }
-
-    if (!key) {
-      if (row.keyDeadlineMs != null && nowFn() >= row.keyDeadlineMs) {
-        await finishUnreconciled("missing_runpod_api_key");
-      } else {
-        await releaseClaimToPending(row.settlementId);
-      }
-      return;
-    }
-
-    let billingTotalUsd = null;
-    let billingApiOk = false;
-    if (key) {
-      const billed = await billing.fetchPodCharges({
-        apiKey: key,
-        podIds: [row.podId || row.podIds?.[0]].filter(Boolean),
-        startTime: row.startedAtMs - 60_000,
-        endTime: nowFn() + 60_000,
-        bucketSize: "hour",
-        timeoutMs: upstreamTimeoutMs
-      });
-      if (billed.ok) {
-        const v = (billing.validateBillingRecords || validateBillingRecords)({
-          records: billed.records || [],
-          podIds: [row.podId || row.podIds?.[0]].filter(Boolean),
-          startedAtMs: row.startedAtMs,
-          stoppedAtMs: row.stoppedAtMs
+    } finally {
+      // Unexpected throw (or forgotten release) must not leave the row stuck in settling.
+      const cur = store.getBillingSettlement(row.settlementId);
+      if (cur?.status === "settling") {
+        store.updateBillingSettlement(row.settlementId, {
+          status: priorStatus === "report_pending" ? "report_pending" : "pending"
         });
-        if (v.ok) {
-          billingApiOk = true;
-          billingTotalUsd = v.totalUsd;
-        } else if (v.retry) {
-          await releaseClaimToPending(row.settlementId);
-          return;
-        } else {
-          await finishUnreconciled(v.reason);
-          return;
-        }
-      } else if (billed.timedOut) {
-        await releaseClaimToPending(row.settlementId);
-        return;
-      }
-      // http_403 / other failures fall through to balance delta.
-    }
-
-    let balanceAfterUsd = null;
-    const up = await fetchMyselfPods(key, userAgent);
-    if (podsListKnown(up)) {
-      const myself = up.body.data.myself;
-      if (typeof myself.clientBalance === "number") balanceAfterUsd = myself.clientBalance;
-      noteObservedRemotePods(myself.pods, { forPodId: row.podId });
-      row = { ...row, ...(store.getBillingSettlement(row.settlementId) || {}) };
-    } else if (!billingApiOk) {
-      await releaseClaimToPending(row.settlementId);
-      return;
-    }
-
-    // Balance window = baseline → settlement now (not merely pod run interval).
-    const settleNow = nowFn();
-    const overlapForeign = overlappingTrackedForeignIds(
-      row.podId, row.sessionId, row.startedAtMs, settleNow
-    );
-    const foreignPodsObserved = mergeForeignIds(row.foreignPodIds, overlapForeign).length > 0
-      || (row.launchRemoteIds || []).some((id) => id && id !== row.podId);
-
-    if (foreignPodsObserved && !billingApiOk) {
-      store.updateBillingSettlement(row.settlementId, {
-        foreignPodIds: mergeForeignIds(row.foreignPodIds, overlapForeign)
-      });
-    }
-
-    // Settlement lag: charge not visible yet and balance unchanged → retry later.
-    if (
-      !billingApiOk
-      && !foreignPodsObserved
-      && typeof row.balanceBeforeUsd === "number"
-      && typeof balanceAfterUsd === "number"
-      && Math.abs(row.balanceBeforeUsd - balanceAfterUsd) < 1e-9
-      && row.meteredMinor > 0
-    ) {
-      await releaseClaimToPending(row.settlementId);
-      return;
-    }
-
-    let attr = billing.attributeCharge({
-      meteredMinor: row.meteredMinor,
-      billingTotalUsd,
-      billingApiOk,
-      balanceBeforeUsd: row.balanceBeforeUsd,
-      balanceAfterUsd,
-      foreignPodsObserved
-    });
-
-    if (attr.status === "reconciled") {
-      const check = isImplausibleTrueUp({
-        deltaMinor: attr.deltaMinor,
-        meteredMinor: row.meteredMinor,
-        grantedMinor: row.grantedMinor,
-        maxDeltaRatio: trueUpMaxDeltaRatio,
-        maxDeltaMinor: trueUpMaxDeltaMinor
-      });
-      if (check.implausible) {
-        attr = {
-          status: "unreconciled",
-          providerMinor: attr.providerMinor,
-          meteredMinor: row.meteredMinor,
-          deltaMinor: attr.deltaMinor,
-          reason: check.reason,
-          source: null
-        };
       }
     }
-
-    const decision = attr.status === "reconciled" ? "billing_true_up" : "billing_unreconciled";
-    store.updateBillingSettlement(row.settlementId, {
-      status: "report_pending",
-      reason: attr.reason,
-      providerMinor: attr.providerMinor,
-      deltaMinor: attr.deltaMinor,
-      source: attr.source,
-      receiptDecision: decision,
-      foreignPodIds: mergeForeignIds(row.foreignPodIds, overlapForeign)
-    });
-    const posted = await emitSettlementReceipt(row, attr);
-    if (!posted) return;
-    await finalizeSettlement(row, attr);
   }
 
   async function finalizeSettlement(row, attr) {

@@ -1221,6 +1221,93 @@ await test("billing8a: settlement max age → unreconciled and drops key", async
   } finally { await ctx.cleanup(); }
 });
 
+await test("billing9: max-age must not rewrite report_pending payload", async () => {
+  let now = 10_500_000;
+  let failReport = true;
+  let lastReportBody = null;
+  const origFetch = globalThis.fetch;
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    proxyOpts: {
+      nowFn: () => now,
+      settlementLagMs: 1,
+      settlementMaxAgeMs: 5_000,
+      fetchImpl: async (url, opts) => {
+        if (String(url).includes("/v1/report")) {
+          lastReportBody = JSON.parse(opts.body);
+          if (failReport) return new Response(JSON.stringify({ error: "boom" }), { status: 500 });
+        }
+        return origFetch(url, opts);
+      }
+    },
+    mockOpts: { nowFn: () => now, autoUptime: false, settlementLagMs: 0, initialBalanceUsd: 50 }
+  });
+  try {
+    const launch = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "rp_age", session: "sess_rp_age"
+    });
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    ctx.mock.setUptime(podId, 60);
+    now += 60_000;
+    await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podId), "test-runpod-key", "test", "operator_kill");
+    ctx.proxy.billing.fetchPodCharges = async () => ({
+      ok: true,
+      totalUsd: 0.05,
+      records: [{ podId, totalAmount: 0.05, timeBilledMs: 60_000 }]
+    });
+    now += 10;
+    await ctx.proxy.meterOnce();
+    const pending = ctx.proxy.store.getSettlementByPodId(podId);
+    assert.equal(pending.status, "report_pending", JSON.stringify(pending));
+    assert.equal(pending.receiptDecision, "billing_true_up");
+    const delta = pending.deltaMinor;
+    assert.ok(delta > 0, `expected positive computed true-up, got ${delta}`);
+    assert.equal(lastReportBody.actual_minor, delta);
+    assert.equal(lastReportBody.decision, "billing_true_up");
+
+    now += 5_000; // past max age — must retry same payload, not settlement_max_age/$0
+    failReport = false;
+    await ctx.proxy.meterOnce();
+    const done = ctx.proxy.store.getSettlementByPodId(podId);
+    assert.equal(done.status, "reconciled");
+    assert.equal(done.deltaMinor, delta);
+    assert.equal(done.reason, pending.reason);
+    assert.notEqual(done.reason, "settlement_max_age");
+    assert.equal(lastReportBody.actual_minor, delta);
+    assert.equal(lastReportBody.decision, "billing_true_up");
+  } finally { await ctx.cleanup(); }
+});
+
+await test("billing10: unexpected throw releases settling claim", async () => {
+  let now = 10_800_000;
+  const ctx = await setup({
+    sessionBudgetMinor: 20_000_000,
+    proxyOpts: { nowFn: () => now, settlementLagMs: 1 },
+    mockOpts: { nowFn: () => now, autoUptime: false, settlementLagMs: 0, initialBalanceUsd: 50 }
+  });
+  try {
+    const launch = await gql(ctx.proxyUrl, { query: LAUNCH_QUERY, variables: launchVars() }, {
+      idem: "throw1", session: "sess_throw"
+    });
+    const podId = launch.json.data.podFindAndDeployOnDemand.id;
+    ctx.mock.setUptime(podId, 60);
+    now += 60_000;
+    await ctx.proxy.hardStopPod(ctx.proxy.store.getPod(podId), "test-runpod-key", "test", "operator_kill");
+    now += 10;
+    ctx.proxy.billing.fetchPodCharges = async () => {
+      throw new Error("simulated billing crash");
+    };
+    await assert.rejects(() => ctx.proxy.processBillingSettlements());
+    const mid = ctx.proxy.store.getSettlementByPodId(podId);
+    assert.equal(mid.status, "pending", "claim must be released without restart");
+    assert.notEqual(mid.status, "settling");
+
+    ctx.proxy.billing.fetchPodCharges = async () => ({ ok: false, totalUsd: null, error: "http_403" });
+    await ctx.proxy.meterOnce();
+    assert.equal(ctx.proxy.store.getSettlementByPodId(podId).status, "reconciled");
+  } finally { await ctx.cleanup(); }
+});
+
 await test("billing8b: overlapping ticks claim settlement once", async () => {
   let now = 11_000_000;
   let reportCalls = 0;
