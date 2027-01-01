@@ -73,7 +73,29 @@ const SCHEMA = `
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL
   );
-`;
+
+  CREATE TABLE IF NOT EXISTS billing_settlements (
+    settlement_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    pod_ids_json TEXT NOT NULL,
+    metered_minor INTEGER NOT NULL,
+    balance_before_usd REAL,
+    started_at_ms INTEGER NOT NULL,
+    stopped_at_ms INTEGER NOT NULL,
+    settle_after_ms INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    reason TEXT,
+    provider_minor INTEGER,
+    delta_minor INTEGER,
+    source TEXT,
+    receipt_decision TEXT,
+    updated_at_ms INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_settlements_pending
+    ON billing_settlements(status, settle_after_ms);
+`
 
 function hydrate(row) {
   return {
@@ -297,12 +319,137 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     db.prepare("DELETE FROM pending_launches WHERE tag = ?").run(tag);
   }
 
+  function upsertBillingSettlement(row) {
+    const now = Date.now();
+    const settlement_id = row.settlementId || `settle_${crypto.randomBytes(8).toString("hex")}`;
+    db.prepare(`
+      INSERT INTO billing_settlements (
+        settlement_id, session_id, agent_id, principal_id, pod_ids_json,
+        metered_minor, balance_before_usd, started_at_ms, stopped_at_ms, settle_after_ms,
+        status, reason, provider_minor, delta_minor, source, receipt_decision, updated_at_ms
+      ) VALUES (
+        @settlement_id, @session_id, @agent_id, @principal_id, @pod_ids_json,
+        @metered_minor, @balance_before_usd, @started_at_ms, @stopped_at_ms, @settle_after_ms,
+        @status, @reason, @provider_minor, @delta_minor, @source, @receipt_decision, @updated_at_ms
+      )
+      ON CONFLICT(settlement_id) DO UPDATE SET
+        status = excluded.status,
+        reason = excluded.reason,
+        provider_minor = excluded.provider_minor,
+        delta_minor = excluded.delta_minor,
+        source = excluded.source,
+        receipt_decision = excluded.receipt_decision,
+        metered_minor = excluded.metered_minor,
+        updated_at_ms = excluded.updated_at_ms
+    `).run({
+      settlement_id,
+      session_id: row.sessionId,
+      agent_id: row.agentId,
+      principal_id: row.principalId,
+      pod_ids_json: JSON.stringify(row.podIds || []),
+      metered_minor: row.meteredMinor ?? 0,
+      balance_before_usd: row.balanceBeforeUsd ?? null,
+      started_at_ms: row.startedAtMs,
+      stopped_at_ms: row.stoppedAtMs,
+      settle_after_ms: row.settleAfterMs,
+      status: row.status || "pending",
+      reason: row.reason || null,
+      provider_minor: row.providerMinor ?? null,
+      delta_minor: row.deltaMinor ?? null,
+      source: row.source || null,
+      receipt_decision: row.receiptDecision || null,
+      updated_at_ms: now
+    });
+    return settlement_id;
+  }
+
+  function listPendingSettlements({ dueBeforeMs } = {}) {
+    let sql = "SELECT * FROM billing_settlements WHERE status = 'pending'";
+    const params = [];
+    if (dueBeforeMs != null) {
+      sql += " AND settle_after_ms <= ?";
+      params.push(dueBeforeMs);
+    }
+    return db.prepare(sql + " ORDER BY settle_after_ms ASC").all(...params).map((r) => ({
+      settlementId: r.settlement_id,
+      sessionId: r.session_id,
+      agentId: r.agent_id,
+      principalId: r.principal_id,
+      podIds: JSON.parse(r.pod_ids_json || "[]"),
+      meteredMinor: r.metered_minor,
+      balanceBeforeUsd: r.balance_before_usd,
+      startedAtMs: r.started_at_ms,
+      stoppedAtMs: r.stopped_at_ms,
+      settleAfterMs: r.settle_after_ms,
+      status: r.status,
+      reason: r.reason,
+      providerMinor: r.provider_minor,
+      deltaMinor: r.delta_minor,
+      source: r.source,
+      receiptDecision: r.receipt_decision
+    }));
+  }
+
+  function getBillingSettlement(settlementId) {
+    const r = db.prepare("SELECT * FROM billing_settlements WHERE settlement_id = ?").get(settlementId);
+    if (!r) return null;
+    return {
+      settlementId: r.settlement_id,
+      sessionId: r.session_id,
+      agentId: r.agent_id,
+      principalId: r.principal_id,
+      podIds: JSON.parse(r.pod_ids_json || "[]"),
+      meteredMinor: r.metered_minor,
+      balanceBeforeUsd: r.balance_before_usd,
+      startedAtMs: r.started_at_ms,
+      stoppedAtMs: r.stopped_at_ms,
+      settleAfterMs: r.settle_after_ms,
+      status: r.status,
+      reason: r.reason,
+      providerMinor: r.provider_minor,
+      deltaMinor: r.delta_minor,
+      source: r.source,
+      receiptDecision: r.receipt_decision
+    };
+  }
+
+  function updateBillingSettlement(settlementId, fields) {
+    const map = {
+      status: "status",
+      reason: "reason",
+      providerMinor: "provider_minor",
+      deltaMinor: "delta_minor",
+      source: "source",
+      receiptDecision: "receipt_decision",
+      meteredMinor: "metered_minor",
+      balanceBeforeUsd: "balance_before_usd"
+    };
+    const sets = ["updated_at_ms = ?"];
+    const params = [Date.now()];
+    for (const [k, v] of Object.entries(fields)) {
+      const col = map[k];
+      if (!col) continue;
+      sets.push(`${col} = ?`);
+      params.push(v);
+    }
+    params.push(settlementId);
+    db.prepare(`UPDATE billing_settlements SET ${sets.join(", ")} WHERE settlement_id = ?`).run(...params);
+  }
+
   return {
     db,
     upsertPod,
     getPod,
     listActivePods,
     countActivePods: (q) => listActivePods(q).length,
+    listPods: ({ sessionId, hardStopped } = {}) => {
+      let sql = "SELECT * FROM tracked_pods WHERE 1=1";
+      const params = [];
+      if (sessionId) { sql += " AND session_id = ?"; params.push(sessionId); }
+      if (hardStopped === true) sql += " AND hard_stopped = 1";
+      if (hardStopped === false) sql += " AND hard_stopped = 0";
+      return db.prepare(sql + " ORDER BY started_at_ms ASC").all(...params).map(hydrate);
+    },
     updateMetering,
     markHardStopped,
     recordSignal,
@@ -314,6 +461,10 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     upsertPendingLaunch,
     listPendingLaunches,
     deletePendingLaunch,
+    upsertBillingSettlement,
+    listPendingSettlements,
+    getBillingSettlement,
+    updateBillingSettlement,
     close: () => db.close()
   };
 }

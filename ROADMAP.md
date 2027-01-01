@@ -8,6 +8,7 @@
 
 ## Deferred
 - **Hosted multi-tenant product** (Auth.js, projects, API keys, per-project stacks) — not in tree; revisit when demand is clear.
+- **Vast.ai GPU adapter** — plug into `reference/provider-billing.mjs` + a Vast proxy sibling of `runpod-proxy.mjs` (holds, meter, settlement true-up). Interface is in place; do not build until needed.
 - JSONL receipt export + offline verifier; `+Anchoring`; `+Onchain-Enforcement`.
 - `+Approvals` / `+Treasury` / `+Breakers` / `+Stablecoin` workers.
 - x402 / MPP egress proxy, MCP tool wrapper, Bifrost session-budget bridge.

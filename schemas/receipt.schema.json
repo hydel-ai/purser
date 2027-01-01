@@ -43,6 +43,8 @@
         "expired",
         "voided",
         "reported",
+        "billing_true_up",
+        "billing_unreconciled",
         "refused",
         "approval_requested",
         "approved",

@@ -26,13 +26,21 @@ const SCHEMA = {
     id: "String",
     clientBalance: "Float",
     currentSpendPerHr: "Float",
+    spendDetails: "SpendDetails",
     pods: "[Pod]"
+  },
+  SpendDetails: {
+    localStoragePerHour: "Float",
+    networkStoragePerHour: "Float",
+    gpuComputePerHour: "Float"
   },
   Pod: {
     id: "String",
     name: "String",
     desiredStatus: "String",
     costPerHr: "Float",
+    containerDiskInGb: "Int",
+    volumeInGb: "Int",
     imageName: "String",
     env: "[String]", // real RunPod: list of "KEY=value" — NOT EnvironmentVariable
     runtime: "PodRuntime",
@@ -152,19 +160,57 @@ function envToStrings(env) {
   });
 }
 
+/** Match reference/provider-billing.mjs documented rates. */
+const DISK_USD_PER_GB_MONTH = 0.10;
+const HOURS_PER_MONTH = 730;
+
+export function mockStorageHourly(volumeInGb = 0, containerDiskInGb = 0) {
+  return (Math.max(0, volumeInGb) + Math.max(0, containerDiskInGb))
+    * DISK_USD_PER_GB_MONTH / HOURS_PER_MONTH;
+}
+
 export function createMockRunpod({
   initialBalanceUsd = 63.85,
   defaultCostPerHr = 2.09,
   unavailableGpuTypes = new Set(),
   autoUptime = true,
   validApiKey = null,
-  nowFn = () => Date.now()
+  nowFn = () => Date.now(),
+  /** Delay before terminate debit hits clientBalance (ms). 0 = immediate. */
+  settlementLagMs = 0,
+  defaultVolumeInGb = 20,
+  defaultContainerDiskInGb = 20
 } = {}) {
   const pods = new Map();
   let clientBalance = initialBalanceUsd;
   let launches = 0;
   let terminates = 0;
   let queries = 0;
+  /** @type {{ atMs: number, amountUsd: number, podId: string }[]} */
+  const pendingCharges = [];
+  /** Settled per-pod charges for REST /v2/billing/pods */
+  const billingByPod = new Map();
+
+  function flushSettledCharges() {
+    const now = nowFn();
+    const still = [];
+    for (const c of pendingCharges) {
+      if (c.atMs <= now) {
+        clientBalance = Math.max(0, clientBalance - c.amountUsd);
+        billingByPod.set(c.podId, (billingByPod.get(c.podId) || 0) + c.amountUsd);
+      } else still.push(c);
+    }
+    pendingCharges.length = 0;
+    pendingCharges.push(...still);
+  }
+
+  function diskHourly(pod) {
+    return mockStorageHourly(pod.volumeInGb || 0, pod.containerDiskInGb || 0);
+  }
+
+  function totalHourly(pod) {
+    return (pod.costPerHr || 0) + diskHourly(pod);
+  }
 
   function detectOps(query = "") {
     const ops = [];
@@ -202,12 +248,45 @@ export function createMockRunpod({
   function spendPerHr() {
     let s = 0;
     for (const p of pods.values()) {
-      if (p.desiredStatus !== "EXITED") s += p.costPerHr;
+      if (p.desiredStatus !== "EXITED") s += totalHourly(p);
     }
     return s;
   }
 
+  function spendDetails() {
+    let gpu = 0;
+    let local = 0;
+    for (const p of pods.values()) {
+      if (p.desiredStatus === "EXITED") continue;
+      gpu += p.costPerHr || 0;
+      local += diskHourly(p);
+    }
+    return {
+      gpuComputePerHour: gpu,
+      localStoragePerHour: local,
+      networkStoragePerHour: 0
+    };
+  }
+
+  function publicPod(p) {
+    return {
+      id: p.id,
+      name: p.name,
+      desiredStatus: p.desiredStatus,
+      costPerHr: p.costPerHr,
+      containerDiskInGb: p.containerDiskInGb,
+      volumeInGb: p.volumeInGb,
+      machine: p.machine,
+      env: p.env || [],
+      runtime: {
+        uptimeInSeconds: uptimeOf(p),
+        ports: p.ports
+      }
+    };
+  }
+
   function handle(body) {
+    flushSettledCharges();
     const schemaCheck = validateRunpodQuery(body.query || "");
     if (!schemaCheck.ok) {
       return {
@@ -234,19 +313,28 @@ export function createMockRunpod({
           }
         };
       }
-      // Like real RunPod: costPerHr is the whole-pod rate (per-GPU unit × gpuCount).
+      // Like real RunPod: costPerHr is the whole-pod compute rate (per-GPU unit × gpuCount).
+      // Disk is NOT included in costPerHr (REST v2 + pricing docs).
       const gpuCount = Number(input.gpuCount ?? body.variables?.input?.gpuCount ?? 1) || 1;
       const unit = body.variables?.input?.__mockUnitCostPerHr
         ?? (gpuTypeId.includes("H100") ? 2.99 : defaultCostPerHr);
       const cost = body.variables?.input?.__mockCostPerHr != null
         ? Number(body.variables.input.__mockCostPerHr)
         : unit * gpuCount;
+      const volumeInGb = Number(
+        input.volumeInGb ?? body.variables?.input?.volumeInGb ?? defaultVolumeInGb
+      ) || 0;
+      const containerDiskInGb = Number(
+        input.containerDiskInGb ?? body.variables?.input?.containerDiskInGb ?? defaultContainerDiskInGb
+      ) || 0;
       const id = "pod_" + crypto.randomBytes(6).toString("hex");
       const pod = {
         id,
         name: input.name || body.variables?.input?.name || "benten-job",
         desiredStatus: "RUNNING",
         costPerHr: cost,
+        volumeInGb,
+        containerDiskInGb,
         gpuCount,
         imageName: input.imageName || body.variables?.input?.imageName || "runpod/pytorch",
         machine: { gpuDisplayName: gpuTypeId },
@@ -265,6 +353,8 @@ export function createMockRunpod({
         name: pod.name,
         desiredStatus: pod.desiredStatus,
         costPerHr: pod.costPerHr,
+        containerDiskInGb: pod.containerDiskInGb,
+        volumeInGb: pod.volumeInGb,
         imageName: pod.imageName,
         machine: pod.machine
       };
@@ -278,7 +368,18 @@ export function createMockRunpod({
       if (pod) {
         pod.uptimeSeconds = uptimeOf(pod);
         pod.desiredStatus = "EXITED";
-        clientBalance = Math.max(0, clientBalance - (pod.uptimeSeconds / 3600) * pod.costPerHr);
+        pod.stoppedAtMs = nowFn();
+        const amountUsd = (pod.uptimeSeconds / 3600) * totalHourly(pod);
+        if (settlementLagMs > 0) {
+          pendingCharges.push({
+            atMs: nowFn() + settlementLagMs,
+            amountUsd,
+            podId: pod.id
+          });
+        } else {
+          clientBalance = Math.max(0, clientBalance - amountUsd);
+          billingByPod.set(pod.id, (billingByPod.get(pod.id) || 0) + amountUsd);
+        }
         terminates += 1;
       }
       if (field === "podTerminate") data.podTerminate = null;
@@ -288,22 +389,13 @@ export function createMockRunpod({
 
     if (ops.includes("myself")) {
       queries += 1;
+      const details = spendDetails();
       data.myself = {
         id: "user_mock",
         clientBalance,
         currentSpendPerHr: spendPerHr(),
-        pods: [...pods.values()].map((p) => ({
-          id: p.id,
-          name: p.name,
-          desiredStatus: p.desiredStatus,
-          costPerHr: p.costPerHr,
-          machine: p.machine,
-          env: p.env || [],
-          runtime: {
-            uptimeInSeconds: uptimeOf(p),
-            ports: p.ports
-          }
-        }))
+        spendDetails: details,
+        pods: [...pods.values()].map(publicPod)
       };
       return { status: 200, body: { data } };
     }
@@ -312,20 +404,7 @@ export function createMockRunpod({
       queries += 1;
       const id = extractId(body) || body.variables?.id;
       const pod = pods.get(id);
-      data.pod = pod
-        ? {
-            id: pod.id,
-            name: pod.name,
-            desiredStatus: pod.desiredStatus,
-            costPerHr: pod.costPerHr,
-            machine: pod.machine,
-            env: pod.env || [],
-            runtime: {
-              uptimeInSeconds: uptimeOf(pod),
-              ports: pod.ports
-            }
-          }
-        : null;
+      data.pod = pod ? publicPod(pod) : null;
       return { status: 200, body: { data } };
     }
 
@@ -340,29 +419,74 @@ export function createMockRunpod({
     return { status: 400, body: { errors: [{ message: `unhandled ops: ${ops.join(",")}` }] } };
   }
 
+  function checkAuth(req, res) {
+    const auth = req.headers["authorization"] || "";
+    if (!auth.toLowerCase().startsWith("bearer ")) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ errors: [{ message: "unauthorized" }] }));
+      return null;
+    }
+    const token = auth.slice(7).trim();
+    if (validApiKey != null && token !== validApiKey) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ errors: [{ message: "unauthorized" }] }));
+      return null;
+    }
+    return token;
+  }
+
+  function handleBillingPods(url) {
+    flushSettledCharges();
+    const podId = url.searchParams.get("podId");
+    const amount = podId ? (billingByPod.get(podId) || 0) : [...billingByPod.values()].reduce((a, b) => a + b, 0);
+    const records = amount > 0
+      ? [{
+          startTime: new Date(0).toISOString(),
+          endTime: new Date(nowFn()).toISOString(),
+          podId: podId || "all",
+          totalAmount: amount,
+          gpuAmount: amount,
+          cpuAmount: 0,
+          diskAmount: 0,
+          timeBilledMs: 0,
+          diskSpaceBilledGb: 0
+        }]
+      : [];
+    return {
+      status: 200,
+      body: {
+        records,
+        metadata: {
+          query: { podId: podId || null, bucketSize: url.searchParams.get("bucketSize") || "hour" },
+          recordCount: records.length,
+          totals: { totalAmount: amount, gpuAmount: amount, cpuAmount: 0, diskAmount: 0 },
+          uniquePodCount: podId ? (amount > 0 ? 1 : 0) : billingByPod.size
+        }
+      }
+    };
+  }
+
   const server = http.createServer(async (req, res) => {
-    if (req.method === "GET" && req.url === "/health") {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    if (req.method === "GET" && url.pathname === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ status: "ok", launches, terminates, pods: pods.size }));
     }
+    if (req.method === "GET" && (url.pathname === "/v2/billing/pods" || url.pathname === "/billing/pods")) {
+      if (!checkAuth(req, res)) return;
+      const out = handleBillingPods(url);
+      res.writeHead(out.status, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify(out.body));
+    }
     const chunks = [];
     for await (const c of req) chunks.push(c);
+    if (!checkAuth(req, res)) return;
     let body;
     try {
       body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
     } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ errors: [{ message: "invalid_json" }] }));
-    }
-    const auth = req.headers["authorization"] || "";
-    if (!auth.toLowerCase().startsWith("bearer ")) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ errors: [{ message: "unauthorized" }] }));
-    }
-    const token = auth.slice(7).trim();
-    if (validApiKey != null && token !== validApiKey) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify({ errors: [{ message: "unauthorized" }] }));
     }
     const out = handle(body);
     res.writeHead(out.status, { "Content-Type": "application/json" });
@@ -402,6 +526,8 @@ export function createMockRunpod({
       name: partial.name || "external",
       desiredStatus: partial.desiredStatus || "RUNNING",
       costPerHr: partial.costPerHr ?? defaultCostPerHr,
+      volumeInGb: partial.volumeInGb ?? defaultVolumeInGb,
+      containerDiskInGb: partial.containerDiskInGb ?? defaultContainerDiskInGb,
       imageName: partial.imageName || "runpod/pytorch",
       machine: partial.machine || { gpuDisplayName: "NVIDIA A100 80GB PCIe" },
       env: envToStrings(partial.env || []),
@@ -414,6 +540,10 @@ export function createMockRunpod({
     return pod;
   }
 
+  function setBillingAmount(podId, amountUsd) {
+    billingByPod.set(podId, amountUsd);
+  }
+
   return {
     server,
     start,
@@ -424,7 +554,14 @@ export function createMockRunpod({
     getPod,
     removePod,
     seedPod,
-    stats: () => ({ launches, terminates, queries, clientBalance, spendPerHr: spendPerHr() }),
+    setBillingAmount,
+    flushSettledCharges,
+    billingByPod,
+    pendingCharges,
+    stats: () => {
+      flushSettledCharges();
+      return { launches, terminates, queries, clientBalance, spendPerHr: spendPerHr() };
+    },
     unavailableGpuTypes,
     validateRunpodQuery
   };
