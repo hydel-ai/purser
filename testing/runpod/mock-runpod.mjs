@@ -188,8 +188,16 @@ export function createMockRunpod({
   let queries = 0;
   /** @type {{ atMs: number, amountUsd: number, podId: string }[]} */
   const pendingCharges = [];
-  /** Settled per-pod charges for REST /v2/billing/pods */
+  /** Settled per-pod charges for REST /v2/billing/pods: { amountUsd, timeBilledMs } */
   const billingByPod = new Map();
+
+  function addBilling(podId, amountUsd, timeBilledMs) {
+    const prev = billingByPod.get(podId) || { amountUsd: 0, timeBilledMs: 0 };
+    billingByPod.set(podId, {
+      amountUsd: prev.amountUsd + amountUsd,
+      timeBilledMs: prev.timeBilledMs + (timeBilledMs || 0)
+    });
+  }
 
   function flushSettledCharges() {
     const now = nowFn();
@@ -197,7 +205,7 @@ export function createMockRunpod({
     for (const c of pendingCharges) {
       if (c.atMs <= now) {
         clientBalance = Math.max(0, clientBalance - c.amountUsd);
-        billingByPod.set(c.podId, (billingByPod.get(c.podId) || 0) + c.amountUsd);
+        addBilling(c.podId, c.amountUsd, c.timeBilledMs || 0);
       } else still.push(c);
     }
     pendingCharges.length = 0;
@@ -370,15 +378,17 @@ export function createMockRunpod({
         pod.desiredStatus = "EXITED";
         pod.stoppedAtMs = nowFn();
         const amountUsd = (pod.uptimeSeconds / 3600) * totalHourly(pod);
+        const timeBilledMs = Math.max(0, pod.uptimeSeconds) * 1000;
         if (settlementLagMs > 0) {
           pendingCharges.push({
             atMs: nowFn() + settlementLagMs,
             amountUsd,
+            timeBilledMs,
             podId: pod.id
           });
         } else {
           clientBalance = Math.max(0, clientBalance - amountUsd);
-          billingByPod.set(pod.id, (billingByPod.get(pod.id) || 0) + amountUsd);
+          addBilling(pod.id, amountUsd, timeBilledMs);
         }
         terminates += 1;
       }
@@ -438,20 +448,23 @@ export function createMockRunpod({
   function handleBillingPods(url) {
     flushSettledCharges();
     const podId = url.searchParams.get("podId");
-    const amount = podId ? (billingByPod.get(podId) || 0) : [...billingByPod.values()].reduce((a, b) => a + b, 0);
-    const records = amount > 0
-      ? [{
-          startTime: new Date(0).toISOString(),
-          endTime: new Date(nowFn()).toISOString(),
-          podId: podId || "all",
-          totalAmount: amount,
-          gpuAmount: amount,
-          cpuAmount: 0,
-          diskAmount: 0,
-          timeBilledMs: 0,
-          diskSpaceBilledGb: 0
-        }]
-      : [];
+    const entries = podId
+      ? (billingByPod.has(podId) ? [[podId, billingByPod.get(podId)]] : [])
+      : [...billingByPod.entries()];
+    const records = entries
+      .filter(([, v]) => v && v.amountUsd > 0)
+      .map(([id, v]) => ({
+        startTime: new Date(0).toISOString(),
+        endTime: new Date(nowFn()).toISOString(),
+        podId: id,
+        totalAmount: v.amountUsd,
+        gpuAmount: v.amountUsd,
+        cpuAmount: 0,
+        diskAmount: 0,
+        timeBilledMs: v.timeBilledMs || 0,
+        diskSpaceBilledGb: 0
+      }));
+    const amount = records.reduce((n, r) => n + r.totalAmount, 0);
     return {
       status: 200,
       body: {
@@ -460,7 +473,7 @@ export function createMockRunpod({
           query: { podId: podId || null, bucketSize: url.searchParams.get("bucketSize") || "hour" },
           recordCount: records.length,
           totals: { totalAmount: amount, gpuAmount: amount, cpuAmount: 0, diskAmount: 0 },
-          uniquePodCount: podId ? (amount > 0 ? 1 : 0) : billingByPod.size
+          uniquePodCount: new Set(records.map((r) => r.podId)).size
         }
       }
     };
@@ -540,8 +553,8 @@ export function createMockRunpod({
     return pod;
   }
 
-  function setBillingAmount(podId, amountUsd) {
-    billingByPod.set(podId, amountUsd);
+  function setBillingAmount(podId, amountUsd, timeBilledMs = 3_600_000) {
+    billingByPod.set(podId, { amountUsd, timeBilledMs });
   }
 
   return {

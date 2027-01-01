@@ -473,12 +473,12 @@ Read-only queries on an allowlist (`myself`, `pod`, `pods`, `gpuTypes`, etc.) MA
 Before each launch authorize and on each meter tick, the proxy MUST query `myself { pods }` and: (a) finalize/commit any tracked pod that is missing or `EXITED` on RunPod (so external kills release holds); (b) count still-running remote pods toward `max_concurrent_pods` even if Purser did not launch them. If the pod-list query fails or is unavailable, launches MUST fail closed (`reconcile_unavailable`). Launch authorization SHOULD be serialized (or equivalently locked) so parallel clients cannot bypass the concurrency cap between reconcile and track.
 
 ### 15.8 Billing true-up (provider charge reconciliation)
-After a session's Purser-managed pods end, the proxy MUST wait a configurable settlement lag (default ~5 minutes; RunPod balance often posts ~3 minutes after terminate) and then reconcile committed/metered spend against the provider's actual charge:
-1. Prefer REST `GET /v2/billing/pods?podId=…` (per-pod `totalAmount` including disk) when available.
-2. Else use `clientBalance` delta from launch to post-settlement **only** when no untracked/foreign pods ran in the window.
-3. Record a receipt via `POST /v1/report` with `decision: "billing_true_up"` (provider amount, metered amount, delta) — do **not** silently rewrite prior commit history. Positive delta counts as additional reported spend.
-4. When attribution is ambiguous (foreign pods, UNKNOWN reconcile, missing key, balance increased), record `decision: "billing_unreconciled"` with a reason and **MUST NOT** guess a charge.
-5. Provider-specific logic lives behind a tiny GPU billing adapter interface (`reference/provider-billing.mjs`) so another provider (e.g. Vast.ai) can plug in later.
+After each Purser-managed pod ends, the proxy MUST wait a configurable settlement lag (default ~5 minutes; RunPod balance often posts ~3 minutes after terminate) and then reconcile that pod's metered spend against the provider's actual charge **once per pod**:
+1. Prefer REST `GET /v2/billing/pods?podId=…` (per-pod `totalAmount` including disk; requires `billing:read`). Validate pod IDs, reject negatives, and require `timeBilledMs` coverage of the run window before finalizing; incomplete data MUST retry (fail closed).
+2. Else use `clientBalance` delta from that pod's launch baseline **only** when no other pod/session overlapped the window (snapshot at launch + every poll; other sessions' Purser pods count). Network volumes and serverless are invisible to balance attribution.
+3. Record via durable outbox → `POST /v1/report` with `decision: "billing_true_up"` / `billing_unreconciled`. Mark terminal status **only after** the ledger accepts the report (same idempotency key on retry). Do not silently rewrite prior commits. Implausible deltas (over hold/budget tolerance) MUST be `billing_unreconciled`. After a successful positive true-up, immediately enforce breached budgets on siblings.
+4. Pass-through API keys MUST remain in memory until settlement completes; after restart, keep pending until a key is rehydrated or a deadline elapses → `missing_runpod_api_key`. Billing HTTP MUST use `upstreamTimeoutMs` (including body read) and MUST run **outside** the launch/meter lock.
+5. Provider-specific logic lives behind `reference/provider-billing.mjs` so another provider (e.g. Vast.ai) can plug in later.
 
 ---
 
