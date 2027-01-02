@@ -152,7 +152,7 @@ function finiteNum(v) {
 }
 
 /** Map GraphQL upstream to REST v2 base (https://api.runpod.io/graphql → …/v2). */
-export function deriveRestBase(graphqlUrl = "") {
+function deriveRestBase(graphqlUrl = "") {
   try {
     const u = new URL(graphqlUrl);
     if (u.hostname === "api.runpod.io") return `${u.origin}/v2`;
@@ -539,7 +539,6 @@ export function createRunpodProxy({
         last_metered_at_ms: stopMs
       });
       store.markHardStopped(latest.pod_id);
-      // Keep pass-through key until settlement finishes (pilot path has no held key).
       st.pendingStops.delete(latest.pod_id);
       store.deletePendingStop(latest.pod_id);
       await emitSignal(latest, "hard_stop", "hard_stop", 0, { reason, action, uptime_seconds: uptimeSeconds });
@@ -588,12 +587,8 @@ export function createRunpodProxy({
     return a0 < b1 && b0 < a1;
   }
 
-  /**
-   * Other Purser-tracked pods (any session) overlapping the balance window are foreign.
-   * Window end is settlement time (not pod stop): charge posts after terminate, and another
-   * pod can start/stop during lag with no poll in between.
-   */
-  function overlappingTrackedForeignIds(podId, _sessionId, startedAtMs, windowEndMs) {
+  /** Foreign if another tracked pod overlaps [startedAtMs, windowEndMs] (settlement time, not stop). */
+  function overlappingTrackedForeignIds(podId, startedAtMs, windowEndMs) {
     const foreign = [];
     const end = windowEndMs ?? nowFn();
     for (const p of store.listPods()) {
@@ -611,17 +606,13 @@ export function createRunpodProxy({
     return [...new Set([...(existing || []), ...(extras || [])].filter(Boolean))];
   }
 
-  /** Pods with open settlements whose balance window is still open. */
   function openSettlementPodIds(exceptPodId = null) {
     return store.listOpenSettlements()
       .map((s) => s.podId)
       .filter((id) => id && id !== exceptPodId);
   }
 
-  /**
-   * New launch ↔ pending settlements: shared account balance cannot be attributed.
-   * Mark existing pending rows foreign, and return those pod ids for the new pod's metadata.
-   */
+  /** New launch makes pending balance settlements ambiguous (shared account). */
   function markPendingSettlementsAmbiguous(newPodId) {
     const prior = openSettlementPodIds(newPodId);
     if (!newPodId) return prior;
@@ -634,6 +625,9 @@ export function createRunpodProxy({
     }
     return prior;
   }
+
+  const settlementPodId = (row) => row?.podId || row?.podIds?.[0] || null;
+  const receiptDecision = (attr) => (attr.status === "reconciled" ? "billing_true_up" : "billing_unreconciled");
 
   function noteObservedRemotePods(remotePods, { forPodId = null } = {}) {
     const running = (remotePods || []).filter((p) => p && p.desiredStatus !== "EXITED");
@@ -674,7 +668,7 @@ export function createRunpodProxy({
     const meta = pod.metadata || {};
     const foreign = mergeForeignIds(
       meta.foreign_pod_ids,
-      overlappingTrackedForeignIds(pod.pod_id, pod.session_id, pod.started_at_ms, stoppedAtMs)
+      overlappingTrackedForeignIds(pod.pod_id, pod.started_at_ms, stoppedAtMs)
     );
     store.upsertBillingSettlement({
       sessionId: pod.session_id,
@@ -695,11 +689,10 @@ export function createRunpodProxy({
     });
   }
 
-  /** Settlements use only the pod's own retained key (or held key) — never another pod's. */
   async function processBillingSettlements(userAgent = "purser-settle/0.5") {
     const due = store.listOpenSettlements({ dueBeforeMs: nowFn() });
     for (const row of due) {
-      const k = keyForPod(row.podId || row.podIds?.[0] || "") || heldApiKey;
+      const k = keyForPod(settlementPodId(row) || "") || heldApiKey;
       await settleOne(row, k, userAgent);
     }
   }
@@ -774,37 +767,36 @@ export function createRunpodProxy({
 
       let billingTotalUsd = null;
       let billingApiOk = false;
-      if (key) {
-        const billed = await billing.fetchPodCharges({
-          apiKey: key,
-          podIds: [row.podId || row.podIds?.[0]].filter(Boolean),
-          startTime: row.startedAtMs - 60_000,
-          endTime: nowFn() + 60_000,
-          bucketSize: "hour",
-          timeoutMs: upstreamTimeoutMs
+      const podId = settlementPodId(row);
+      const billed = await billing.fetchPodCharges({
+        apiKey: key,
+        podIds: [podId].filter(Boolean),
+        startTime: row.startedAtMs - 60_000,
+        endTime: nowFn() + 60_000,
+        bucketSize: "hour",
+        timeoutMs: upstreamTimeoutMs
+      });
+      if (billed.ok) {
+        const validate = billing.validateBillingRecords || validateBillingRecords;
+        const v = validate({
+          records: billed.records || [],
+          podIds: [podId].filter(Boolean),
+          startedAtMs: row.startedAtMs,
+          stoppedAtMs: row.stoppedAtMs
         });
-        if (billed.ok) {
-          const v = (billing.validateBillingRecords || validateBillingRecords)({
-            records: billed.records || [],
-            podIds: [row.podId || row.podIds?.[0]].filter(Boolean),
-            startedAtMs: row.startedAtMs,
-            stoppedAtMs: row.stoppedAtMs
-          });
-          if (v.ok) {
-            billingApiOk = true;
-            billingTotalUsd = v.totalUsd;
-          } else if (v.retry) {
-            await releaseClaimToPending(row.settlementId);
-            return;
-          } else {
-            await finishUnreconciled(v.reason);
-            return;
-          }
-        } else if (billed.timedOut) {
+        if (v.ok) {
+          billingApiOk = true;
+          billingTotalUsd = v.totalUsd;
+        } else if (v.retry) {
           await releaseClaimToPending(row.settlementId);
           return;
+        } else {
+          await finishUnreconciled(v.reason);
+          return;
         }
-        // http_403 / other failures fall through to balance delta.
+      } else if (billed.timedOut) {
+        await releaseClaimToPending(row.settlementId);
+        return;
       }
 
       let balanceAfterUsd = null;
@@ -812,20 +804,17 @@ export function createRunpodProxy({
       if (podsListKnown(up)) {
         const myself = up.body.data.myself;
         if (typeof myself.clientBalance === "number") balanceAfterUsd = myself.clientBalance;
-        noteObservedRemotePods(myself.pods, { forPodId: row.podId });
+        noteObservedRemotePods(myself.pods, { forPodId: podId });
         row = { ...row, ...(store.getBillingSettlement(row.settlementId) || {}), priorStatus };
       } else if (!billingApiOk) {
         await releaseClaimToPending(row.settlementId);
         return;
       }
 
-      // Balance window = baseline → settlement now (not merely pod run interval).
       const settleNow = nowFn();
-      const overlapForeign = overlappingTrackedForeignIds(
-        row.podId, row.sessionId, row.startedAtMs, settleNow
-      );
+      const overlapForeign = overlappingTrackedForeignIds(podId, row.startedAtMs, settleNow);
       const foreignPodsObserved = mergeForeignIds(row.foreignPodIds, overlapForeign).length > 0
-        || (row.launchRemoteIds || []).some((id) => id && id !== row.podId);
+        || (row.launchRemoteIds || []).some((id) => id && id !== podId);
 
       if (foreignPodsObserved && !billingApiOk) {
         store.updateBillingSettlement(row.settlementId, {
@@ -833,7 +822,6 @@ export function createRunpodProxy({
         });
       }
 
-      // Settlement lag: charge not visible yet and balance unchanged → retry later.
       if (
         !billingApiOk
         && !foreignPodsObserved
@@ -875,21 +863,19 @@ export function createRunpodProxy({
         }
       }
 
-      const decision = attr.status === "reconciled" ? "billing_true_up" : "billing_unreconciled";
       store.updateBillingSettlement(row.settlementId, {
         status: "report_pending",
         reason: attr.reason,
         providerMinor: attr.providerMinor,
         deltaMinor: attr.deltaMinor,
         source: attr.source,
-        receiptDecision: decision,
+        receiptDecision: receiptDecision(attr),
         foreignPodIds: mergeForeignIds(row.foreignPodIds, overlapForeign)
       });
       const posted = await emitSettlementReceipt(row, attr);
       if (!posted) return;
       await finalizeSettlement(row, attr);
     } finally {
-      // Unexpected throw (or forgotten release) must not leave the row stuck in settling.
       const cur = store.getBillingSettlement(row.settlementId);
       if (cur?.status === "settling") {
         store.updateBillingSettlement(row.settlementId, {
@@ -900,23 +886,22 @@ export function createRunpodProxy({
   }
 
   async function finalizeSettlement(row, attr) {
-    const decision = attr.status === "reconciled" ? "billing_true_up" : "billing_unreconciled";
     store.updateBillingSettlement(row.settlementId, {
       status: attr.status,
       reason: attr.reason,
       providerMinor: attr.providerMinor,
       deltaMinor: attr.deltaMinor,
       source: attr.source,
-      receiptDecision: decision
+      receiptDecision: receiptDecision(attr)
     });
-    if (row.podId) forgetPodKey(row.podId);
+    const pid = settlementPodId(row);
+    if (pid) forgetPodKey(pid);
     if (attr.status === "reconciled" && (attr.deltaMinor || 0) > 0) {
       await enforceAfterTrueUp(row);
     }
   }
 
   async function enforceAfterTrueUp(row) {
-    // Immediate budget check so siblings stop without waiting for the next meter tick.
     try {
       const bud = await authz(
         `/v1/sessions/${encodeURIComponent(row.sessionId)}/budget?agent_id=${encodeURIComponent(row.agentId)}`
@@ -932,11 +917,11 @@ export function createRunpodProxy({
   }
 
   async function emitSettlementReceipt(row, attr) {
-    const decision = attr.status === "reconciled" ? "billing_true_up" : "billing_unreconciled";
+    const decision = receiptDecision(attr);
     const delta = attr.status === "reconciled" ? Math.max(0, attr.deltaMinor || 0) : 0;
     const idem = `billing_settle_${row.settlementId}`;
-    const attempts = (row.reportAttempts || 0) + 1;
-    store.updateBillingSettlement(row.settlementId, { reportAttempts: attempts });
+    const podId = settlementPodId(row);
+    store.updateBillingSettlement(row.settlementId, { reportAttempts: (row.reportAttempts || 0) + 1 });
     let out;
     try {
       out = await authz("/v1/report", {
@@ -954,7 +939,7 @@ export function createRunpodProxy({
           scale: 6,
           decision,
           code: attr.reason,
-          settlement_ref: `runpod:billing_true_up:${row.podId || row.podIds?.[0] || ""}`,
+          settlement_ref: `runpod:billing_true_up:${podId || ""}`,
           delivery: attr.status === "reconciled" ? "delivered" : "unknown",
           metadata: {
             provider_minor: attr.providerMinor,
@@ -962,8 +947,7 @@ export function createRunpodProxy({
             delta_minor: attr.deltaMinor,
             source: attr.source,
             reason: attr.reason,
-            pod_id: row.podId,
-            // Balance attribution cannot see network volumes or serverless.
+            pod_id: podId,
             balance_blind_spots: ["network_volumes", "serverless"]
           }
         }
@@ -973,7 +957,7 @@ export function createRunpodProxy({
     }
     if (!out.res.ok) return false;
     await emitSignal({
-      pod_id: row.podId || row.podIds?.[0] || "none",
+      pod_id: podId || "none",
       session_id: row.sessionId,
       hold_id: null,
       cost_per_hr: 0
@@ -1746,9 +1730,7 @@ export function createRunpodProxy({
       }
       if (myself) await maybeEmitSpendRateDivergence(myself);
     });
-    // Settlement (incl. billing HTTP) runs outside the enforcement lock so a hung
-    // /v2/billing/pods cannot block wall-time hard stops for other pods.
-    // Keys are bound per pod — never pass a shared anyKey into settlement.
+    // Settlement outside the lock; keys bound per pod (never shared anyKey).
     await processBillingSettlements(userAgent);
   }
 

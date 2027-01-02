@@ -1,35 +1,16 @@
 #!/usr/bin/env node
 /**
- * Provider-agnostic GPU billing helpers.
- * RunPod implements this; Vast.ai can plug in later without changing Purser core.
- *
- * RunPod facts (verified against docs + GraphQL/REST schema):
- * - Pod.costPerHr / REST cost = compute only (not disk).
- * - Container + volume disk are billed separately ($0.10/GB/month while running).
- * - myself.currentSpendPerHr / spendDetails include storage burn.
- * - REST GET /v2/billing/pods returns per-pod totalAmount (gpu+cpu+disk); needs billing:read.
- * - GraphQL myself.billing.gpuCloud is aggregated by gpuType/time — no podId.
- * - Balance-delta attribution cannot see network volumes or serverless spend.
+ * GPU billing helpers (RunPod now; Vast.ai later).
+ * costPerHr is compute-only; disk is $0.10/GB/mo ÷ 730. Prefer REST /billing/pods
+ * (needs billing:read); else attributable clientBalance delta when no foreign overlap.
  */
 
-/** Documented RunPod pod disk rates while running (USD / GB / month). */
 export const RUNPOD_DISK_USD_PER_GB_MONTH = Object.freeze({
   containerRunning: 0.10,
   volumeRunning: 0.10
 });
 
-/** Average month length used to convert $/GB/month → $/hr (RunPod bills disk per-second). */
 export const HOURS_PER_MONTH = 730;
-
-/**
- * @typedef {object} SettlementAttribution
- * @property {"reconciled"|"unreconciled"} status
- * @property {number|null} providerMinor
- * @property {number} meteredMinor
- * @property {number|null} deltaMinor
- * @property {string} reason
- * @property {"billing_api"|"client_balance"|null} source
- */
 
 export function diskStorageHourlyUsd({
   volumeInGb = 0,
@@ -61,10 +42,7 @@ export function usdToMinorCeil(usd) {
   return Math.max(0, Math.ceil(Number(usd) * 1_000_000));
 }
 
-/**
- * Validate REST /v2/billing/pods records before finalizing.
- * Incomplete coverage → retry; negatives / wrong pod IDs → unreconciled (not clamped).
- */
+/** Incomplete coverage → retry; negatives / missing/wrong podIds → unreconciled (not clamped). */
 export function validateBillingRecords({
   records = [],
   podIds = [],
@@ -124,11 +102,7 @@ export function validateBillingRecords({
   return { ok: true, retry: false, reason: "billing_api", totalUsd, timeBilledMs };
 }
 
-/**
- * Prefer REST pod billing when valid; else clientBalance delta only when no foreign overlap.
- * Network volumes and serverless are invisible to balance attribution — document callers must
- * treat balance deltas as unsafe whenever those could have run.
- */
+/** Prefer REST billing; else clientBalance delta only with no foreign overlap. */
 export function attributeProviderCharge({
   meteredMinor,
   billingTotalUsd = null,
@@ -200,12 +174,7 @@ export function attributeProviderCharge({
   };
 }
 
-/**
- * True-up over hold/budget tolerance → unreconciled rather than posting a huge adjustment.
- * Default maxDeltaRatio=2 means a positive delta may be at most 2× max(granted, metered);
- * larger swings are treated as attribution failure (fail closed). Override via
- * PURSER_RUNPOD_TRUEUP_MAX_RATIO / trueUpMaxDeltaRatio, or an absolute maxDeltaMinor.
- */
+/** Default: positive delta may be at most 2× max(granted, metered); else unreconciled. */
 export function isImplausibleTrueUp({
   deltaMinor,
   meteredMinor,
@@ -245,11 +214,6 @@ export function createGpuBillingAdapter(impl) {
   };
 }
 
-/**
- * RunPod adapter: disk from documented rates + Pod.volumeInGb/containerDiskInGb;
- * live cross-check via myself.currentSpendPerHr / spendDetails;
- * settlement via REST /v2/billing/pods (preferred; needs billing:read) or attributable clientBalance delta.
- */
 export function createRunpodBillingAdapter({
   restBaseUrl = "https://api.runpod.io/v2",
   fetchImpl = globalThis.fetch,
@@ -325,14 +289,12 @@ export function createRunpodBillingAdapter({
           if (signal.aborted) ctrl.abort();
           else signal.addEventListener("abort", onParentAbort, { once: true });
         }
-        let res;
         try {
-          res = await fetchImpl(url, {
+          const res = await fetchImpl(url, {
             method: "GET",
             headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
             signal: ctrl.signal
           });
-          // Abort covers the body read as well.
           const body = await res.json();
           if (!(res.status >= 200 && res.status < 300)) {
             return { ok: false, totalUsd: null, error: `http_${res.status}` };

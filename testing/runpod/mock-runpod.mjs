@@ -553,10 +553,6 @@ export function createMockRunpod({
     return pod;
   }
 
-  function setBillingAmount(podId, amountUsd, timeBilledMs = 3_600_000) {
-    billingByPod.set(podId, { amountUsd, timeBilledMs });
-  }
-
   return {
     server,
     start,
@@ -567,15 +563,10 @@ export function createMockRunpod({
     getPod,
     removePod,
     seedPod,
-    setBillingAmount,
     flushSettledCharges,
-    billingByPod,
-    pendingCharges,
     stats: () => {
       flushSettledCharges();
       return { launches, terminates, queries, clientBalance, spendPerHr: spendPerHr() };
-    },
-    unavailableGpuTypes,
-    validateRunpodQuery
+    }
   };
 }

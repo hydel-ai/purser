@@ -101,7 +101,6 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS idx_settlements_pending
     ON billing_settlements(status, settle_after_ms);
-  -- idx_settlements_pod is created after migrations so a9faa81 DBs (no pod_id) can upgrade.
 `
 
 function hydrate(row) {
@@ -124,7 +123,7 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
   } catch {
     /* already present */
   }
-  // Migrations MUST run before indexes that reference new columns (a9faa81 lacked pod_id).
+  // Migrate before indexes on new columns (a9faa81 lacked pod_id).
   for (const col of [
     "ALTER TABLE billing_settlements ADD COLUMN pod_id TEXT",
     "ALTER TABLE billing_settlements ADD COLUMN granted_minor INTEGER",
@@ -138,7 +137,6 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
   try {
     db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_settlements_pod ON billing_settlements(pod_id) WHERE pod_id IS NOT NULL");
   } catch { /* already present */ }
-  // Crash recovery: mid-flight claims become retryable.
   try {
     db.exec(`
       UPDATE billing_settlements SET status = CASE
@@ -147,7 +145,7 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
       END
       WHERE status = 'settling'
     `);
-  } catch { /* table may be brand new without rows */ }
+  } catch { /* empty / new db */ }
 
   function mapSettlement(r) {
     if (!r) return null;
@@ -446,10 +444,9 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     return db.prepare(sql + " ORDER BY settle_after_ms ASC").all(...params).map(mapSettlement);
   }
 
-  /** Atomic claim so overlapping meter ticks cannot settle the same row twice. */
   function claimBillingSettlement(settlementId) {
     const cur = getBillingSettlement(settlementId);
-    if (!cur || !["pending", "report_pending", "settling"].includes(cur.status)) return null;
+    if (!cur || !["pending", "report_pending"].includes(cur.status)) return null;
     const r = db.prepare(`
       UPDATE billing_settlements
       SET status = 'settling', updated_at_ms = ?
@@ -457,10 +454,6 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     `).run(Date.now(), settlementId);
     if (r.changes === 0) return null;
     return { ...cur, priorStatus: cur.status, status: "settling" };
-  }
-
-  function listPendingSettlements(opts = {}) {
-    return listOpenSettlements(opts).filter((s) => s.status === "pending" || opts.includeReportPending);
   }
 
   function getBillingSettlement(settlementId) {
@@ -530,7 +523,6 @@ export function createRunpodStore({ dbPath = ":memory:" } = {}) {
     listPendingLaunches,
     deletePendingLaunch,
     upsertBillingSettlement,
-    listPendingSettlements,
     listOpenSettlements,
     claimBillingSettlement,
     getBillingSettlement,
