@@ -18,3 +18,12 @@ hosted-data/
 *.shm
 .DS_Store
 exported-receipts/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/

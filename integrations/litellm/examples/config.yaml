@@ -1,0 +1,12 @@
+# Example LiteLLM proxy config using Purser.
+#   export PURSER_URL=http://127.0.0.1:8792
+#   litellm --config integrations/litellm/examples/config.yaml
+
+model_list:
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+
+litellm_settings:
+  callbacks:
+    - purser_litellm.proxy_handler_instance
