@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "purser-litellm"
+version = "0.1.0"
+description = "Purser spend-authorization callback for LiteLLM (hold → commit/release)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [{ name = "Hydel AI" }]
+keywords = ["purser", "litellm", "budget", "authorization", "agents"]
+dependencies = [
+  "httpx>=0.27",
+  "litellm>=1.50",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[project.urls]
+Homepage = "https://github.com/hydel-ai/purser"
+Documentation = "https://github.com/hydel-ai/purser/tree/main/integrations/litellm"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["purser_litellm*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+markers = [
+  "e2e: end-to-end tests that spawn the reference Purser authorizer",
+]

@@ -88,6 +88,10 @@ npm install
 npm run test:all   # schemas + conformance + RunPod mocks + demo guards
 ```
 
+## LiteLLM
+
+Hold-before-spend for the LiteLLM proxy and SDK lives in [`integrations/litellm/`](integrations/litellm/) (`purser-litellm`). Install from that path, set `PURSER_URL`, and register `purser_litellm.proxy_handler_instance` (or `PurserLogger()` in the SDK). See that folder’s README for a 60-second quickstart.
+
 ## Repo map
 
 | Path | What |
@@ -95,6 +99,7 @@ npm run test:all   # schemas + conformance + RunPod mocks + demo guards
 | `bin/purser.mjs` | Zero-config CLI (`npx @hydel-ai/purser`) |
 | `hosted/` | One-process dashboard + proxies |
 | `reference/` | Authorizer, SQLite/Postgres, OpenAI + RunPod proxies |
+| `integrations/litellm/` | LiteLLM callback package (`purser-litellm`) |
 | `app/` | Public marketing demo site (simulation only) |
 | `SPEC.md` | Protocol |
 | `conformance/` | Core suite |
