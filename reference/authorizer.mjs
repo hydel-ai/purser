@@ -1068,7 +1068,9 @@ export function createAuthorizer({
     const nowMs = Date.now();
     if (!reqBody || typeof reqBody !== "object") return makeRefusal(null, { status: 400, error: "invalid_request", code: "do_not_retry", retry: "fix_request", scope: "payment", message: "Body must be JSON object." });
     const idempotency_key = reqBody.idempotency_key || headerIdemKey;
-    const { session_id, parent_session_id, agent_id, principal_id, rail, payee, actual_minor, asset, scale, settlement_ref, delivery = "delivered" } = reqBody;
+    const { session_id, parent_session_id, agent_id, principal_id, rail, payee, actual_minor, asset, scale, settlement_ref, delivery = "delivered", code } = reqBody;
+    const allowedDecisions = new Set(["reported", "billing_true_up", "billing_unreconciled"]);
+    const decision = allowedDecisions.has(reqBody.decision) ? reqBody.decision : "reported";
     if (!idempotency_key || !session_id || !agent_id || !principal_id || !rail || !asset) {
       return makeRefusal(null, { status: 400, error: "invalid_request", code: "do_not_retry", retry: "fix_request", scope: "payment", message: "Missing required fields for /v1/report." });
     }
@@ -1078,7 +1080,12 @@ export function createAuthorizer({
     const conv = convertToUnit(actual_minor, asset, scale);
     if (!conv.ok) return makeRefusal(null, { status: 403, error: "invalid_request", code: conv.code, retry: "fix_request", scope: "payment", message: `Unsupported asset ${asset}.` });
     const unitActual = conv.minor;
-    const payload_hash = sha256Hex(canonicalJson({ session_id, agent_id, principal_id, rail, payee: payee || null, actual_minor, asset, settlement_ref: settlement_ref || null }));
+    // billing_unreconciled records audit only (amount may be 0) without guessing spend.
+    const countsTowardBudget = decision !== "billing_unreconciled";
+    const payload_hash = sha256Hex(canonicalJson({
+      session_id, agent_id, principal_id, rail, payee: payee || null,
+      actual_minor, asset, settlement_ref: settlement_ref || null, decision
+    }));
     const pendingExports = [];
 
     try {
@@ -1100,6 +1107,7 @@ export function createAuthorizer({
         );
 
         const report_id = "rep_" + crypto.randomBytes(8).toString("hex");
+        const reportMinor = countsTowardBudget ? unitActual : 0;
         await tx.run(`
           INSERT INTO reports (
             report_id, idempotency_key, payload_hash, session_id, root_session_id,
@@ -1108,7 +1116,7 @@ export function createAuthorizer({
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
         `, [
           report_id, idempotency_key, payload_hash, session_id, rootSessionId,
-          agent_id, principal_id, rail, payee || null, unitActual, policy.unit_of_account,
+          agent_id, principal_id, rail, payee || null, reportMinor, policy.unit_of_account,
           policy.scale, nowMs, settlement_ref || null, delivery
         ]);
 
@@ -1117,15 +1125,16 @@ export function createAuthorizer({
         const signals = await summarizeBudgetSignals(tx, scopes, rootSessionId, rail);
 
         const receipt = await appendReceipt(tx, {
-          decision: "reported", idempotency_key, session_id, agent_id, principal_id, rail,
+          decision, idempotency_key, session_id, agent_id, principal_id, rail,
           payee: payee || undefined, amount_minor: unitActual, asset: policy.unit_of_account, scale: policy.scale,
           mandate_check: signals.breached_scopes.length > 0 ? "fails" : "holds",
           ...(signals.breached_scopes.length > 0 ? { over_limit: true, breached_scopes: signals.breached_scopes } : {}),
+          ...(code ? { code } : {}),
           settlement_ref, delivery, budget_state: signals.budget_state, remaining_after: rem
         }, pendingExports);
 
         const responseBody = {
-          report_id, status: "recorded", budget_exceeded: signals.breached_scopes.length > 0,
+          report_id, status: "recorded", decision, budget_exceeded: signals.breached_scopes.length > 0,
           actual_minor: unitActual, asset: policy.unit_of_account, scale: policy.scale,
           breached_scopes: signals.breached_scopes, remaining: rem,
           budget_state: signals.budget_state, budget_low: signals.budget_low, receipt_id: receipt.receipt_id

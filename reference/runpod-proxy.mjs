@@ -3,13 +3,21 @@
  * Purser RunPod GraphQL proxy.
  *
  * Opt in: point GQL_URL here + send X-Agent-Session.
- * Launch: estimate → authorize → forward → release on failure → true-up from costPerHr.
- * Meter: uptimeInSeconds × costPerHr via /checkpoint. hard_stop → podTerminate by default.
+ * Launch: estimate → authorize → forward → true-up from compute costPerHr + disk.
+ * Meter: uptime × (costPerHr + storage) via /checkpoint. hard_stop → podTerminate by default.
+ * After pods end: wait settlement lag, reconcile provider charge → billing_true_up receipt.
  */
 import http from "node:http";
 import crypto from "node:crypto";
 import { resolveOperatorToken } from "./env.mjs";
 import { createRunpodStore } from "./runpod-store.mjs";
+import {
+  createRunpodBillingAdapter,
+  diskStorageHourlyUsd,
+  totalHourlyUsd,
+  isImplausibleTrueUp,
+  validateBillingRecords
+} from "./provider-billing.mjs";
 
 export const DEFAULT_GPU_PRICE_TABLE_USD = {
   "NVIDIA A100 80GB PCIe": 2.09,
@@ -45,8 +53,10 @@ export function extractLaunchInput(body) {
     const m = q.match(new RegExp(`${name}\\s*:\\s*"([^"]+)"`));
     if (m) out[name] = m[1];
   }
-  const n = q.match(/gpuCount\s*:\s*(\d+)/);
-  if (n) out.gpuCount = Number(n[1]);
+  for (const name of ["gpuCount", "volumeInGb", "containerDiskInGb"]) {
+    const n = q.match(new RegExp(`${name}\\s*:\\s*(\\d+)`));
+    if (n) out[name] = Number(n[1]);
+  }
   return out;
 }
 
@@ -68,15 +78,24 @@ export function estimateHourlyUsd(gpuTypeId, priceTable = DEFAULT_GPU_PRICE_TABL
   return priceTable.default ?? 3.5;
 }
 
-export function estimateGrantMinor({ gpuTypeId, gpuCount = 1, maxDurationSeconds, priceTable, maxCostPerHrUsd }) {
-  const hourly = estimateHourlyUsd(gpuTypeId, priceTable, maxCostPerHrUsd) * (gpuCount || 1);
+export function estimateGrantMinor({
+  gpuTypeId, gpuCount = 1, maxDurationSeconds, priceTable, maxCostPerHrUsd,
+  volumeInGb = 0, containerDiskInGb = 0, storageHourlyOverride = null
+}) {
+  const compute = estimateHourlyUsd(gpuTypeId, priceTable, maxCostPerHrUsd) * (gpuCount || 1);
+  const hourly = totalHourlyUsd({
+    costPerHr: compute, volumeInGb, containerDiskInGb, storageHourlyOverride
+  });
   return usdToMinor(hourly * Math.max(maxDurationSeconds / 3600, 1 / 60));
 }
 
+/** Metered spend from uptime × effective $/hr (compute + storage). */
 export function spendFromUptime({ uptimeSeconds, costPerHr }) {
   if (!(uptimeSeconds >= 0) || !(costPerHr > 0)) return 0;
   return usdToMinor((uptimeSeconds / 3600) * costPerHr);
 }
+
+export { diskStorageHourlyUsd, totalHourlyUsd };
 
 export const LAUNCH_TAG_PREFIX = "__purser_";
 
@@ -132,6 +151,30 @@ function finiteNum(v) {
   return Number.isFinite(n) ? n : null;
 }
 
+/** Map GraphQL upstream to REST v2 base (https://api.runpod.io/graphql → …/v2). */
+function deriveRestBase(graphqlUrl = "") {
+  try {
+    const u = new URL(graphqlUrl);
+    if (u.hostname === "api.runpod.io") return `${u.origin}/v2`;
+    // Local mock: same origin; mock serves /v2/billing/pods alongside GraphQL.
+    return u.origin;
+  } catch {
+    return "https://api.runpod.io/v2";
+  }
+}
+
+function diskFromPodOrInput(podData, input = {}) {
+  const volumeInGb = finiteNum(podData?.volumeInGb)
+    ?? finiteNum(input.volumeInGb)
+    ?? finiteNum(input.volume_in_gb)
+    ?? 0;
+  const containerDiskInGb = finiteNum(podData?.containerDiskInGb)
+    ?? finiteNum(input.containerDiskInGb)
+    ?? finiteNum(input.container_disk_in_gb)
+    ?? 0;
+  return { volumeInGb, containerDiskInGb };
+}
+
 function identityFrom(req) {
   return {
     sessionId: req.headers["x-agent-session"] || req.headers["x-bf-session-id"] || "",
@@ -156,11 +199,13 @@ function refuse(status, code, message, extra = {}) {
 export function createRunpodProxy({
   authorizerUrl = "http://127.0.0.1:8787",
   upstreamUrl = "https://api.runpod.io/graphql",
+  /** REST base for /v2/billing/pods (defaults derived from GraphQL host). */
+  restBaseUrl = "",
   heldApiKey = "",
   storePath = ":memory:",
   priceTable = DEFAULT_GPU_PRICE_TABLE_USD,
   maxCostPerHrUsd = 3.5,
-  /** Hard ceiling on $/hr (estimate + actual). Null = no ceiling beyond estimates. */
+  /** Hard ceiling on $/hr (estimate + actual, including disk). Null = no ceiling beyond estimates. */
   maxHourlyRateUsd = null,
   maxDurationSeconds = 3 * 3600,
   warnRunwayMinutes = 10,
@@ -169,7 +214,21 @@ export function createRunpodProxy({
   hardStopAction = "terminate",
   balanceCapUsd = null,
   meterIntervalMs = 5_000,
-  /** Per-call timeout for RunPod upstream (ms). */
+  /** Wait after a pod stops before balance/billing true-up (default 5 min). */
+  settlementLagMs = Number(process.env.PURSER_RUNPOD_SETTLEMENT_LAG_MS) || 5 * 60_000,
+  /** After restart, how long to wait for a rehydrated pass-through key before unreconciled. */
+  settlementKeyDeadlineMs = Number(process.env.PURSER_RUNPOD_SETTLEMENT_KEY_DEADLINE_MS) || 30 * 60_000,
+  /** Max age after stop for incomplete/timeout billing retries before unreconciled (default 24h). */
+  settlementMaxAgeMs = Number(process.env.PURSER_RUNPOD_SETTLEMENT_MAX_AGE_MS) || 24 * 60 * 60_000,
+  /** Reject true-ups larger than this multiple of max(granted, metered). Default 2×. */
+  trueUpMaxDeltaRatio = Number(process.env.PURSER_RUNPOD_TRUEUP_MAX_RATIO) || 2,
+  trueUpMaxDeltaMinor = process.env.PURSER_RUNPOD_TRUEUP_MAX_MINOR
+    ? Number(process.env.PURSER_RUNPOD_TRUEUP_MAX_MINOR) : null,
+  /** Emit spend_rate_divergence when |provider−metered| exceeds both thresholds. */
+  spendRateDivergeAbsUsd = Number(process.env.PURSER_RUNPOD_DIVERGE_ABS_USD) || 0.02,
+  spendRateDivergePct = Number(process.env.PURSER_RUNPOD_DIVERGE_PCT) || 0.05,
+  billingAdapter = null,
+  /** Per-call timeout for RunPod upstream (ms), including billing body reads. */
   upstreamTimeoutMs = Number(process.env.PURSER_RUNPOD_TIMEOUT_MS) || 10_000,
   /** Consecutive successful reconciles with no tagged pod before releasing a lost-launch hold. */
   pendingLaunchMisses = 2,
@@ -185,6 +244,16 @@ export function createRunpodProxy({
   const store = createRunpodStore({ dbPath: storePath });
   const softMinutes = softStopRunwayMinutes ?? Math.max(1, Math.floor(warnRunwayMinutes / 2));
   const hourlyCeiling = finiteNum(maxHourlyRateUsd) > 0 ? maxHourlyRateUsd : null;
+  const resolvedRestBase = restBaseUrl
+    || process.env.PURSER_RUNPOD_REST_URL
+    || deriveRestBase(upstreamUrl);
+  const billing = billingAdapter || createRunpodBillingAdapter({
+    restBaseUrl: resolvedRestBase,
+    fetchImpl,
+    divergeAbsUsd: spendRateDivergeAbsUsd,
+    divergePct: spendRateDivergePct,
+    timeoutMs: upstreamTimeoutMs
+  });
   let meterTimer = null;
   let epoch = 0; // bumps on track; stale myself snapshots bail out
   let runpodChain = Promise.resolve(); // serialize launch + reconcile
@@ -200,9 +269,8 @@ export function createRunpodProxy({
       return st.keys.get(podId) || heldApiKey || fallback || "";
     },
     anyKey() {
-      for (const id of store.listActivePods().map((p) => p.pod_id)) {
-        if (st.keys.get(id)) return st.keys.get(id);
-      }
+      // Include keys retained for stopped pods awaiting billing settlement.
+      for (const k of st.keys.values()) if (k) return k;
       for (const p of st.pendingLaunches.values()) if (p.key) return p.key;
       return heldApiKey || "";
     },
@@ -217,6 +285,9 @@ export function createRunpodProxy({
     },
     applyKey(key) {
       for (const p of store.listActivePods()) st.remember(p.pod_id, key);
+      for (const s of store.listOpenSettlements()) {
+        if (s.podId) st.remember(s.podId, key);
+      }
       for (const p of st.pendingLaunches.values()) p.key = key;
     },
     missingPods() {
@@ -446,8 +517,12 @@ export function createRunpodProxy({
         return { ok: false, reason: up.networkError ? "upstream_network_error" : "upstream_rejected", status: up.status };
       }
       const latest = store.getPod(pod.pod_id) || pod;
+      const stopMs = nowFn();
+      const wallSeconds = Math.max(0, Math.floor((stopMs - latest.started_at_ms) / 1000));
+      // Close the final uptime gap: meter through confirmed stop, not last poll watermark.
+      const uptimeSeconds = Math.max(latest.last_uptime_seconds || 0, wallSeconds);
       const spent = Math.max(latest.checkpointed_minor, spendFromUptime({
-        uptimeSeconds: latest.last_uptime_seconds, costPerHr: latest.cost_per_hr
+        uptimeSeconds, costPerHr: latest.cost_per_hr
       }));
       await authz(`/v1/holds/${latest.hold_id}/commit`, {
         method: "POST",
@@ -458,9 +533,16 @@ export function createRunpodProxy({
           hold_token: latest.hold_token
         }
       });
+      store.updateMetering(latest.pod_id, {
+        last_uptime_seconds: uptimeSeconds,
+        checkpointed_minor: spent,
+        last_metered_at_ms: stopMs
+      });
       store.markHardStopped(latest.pod_id);
-      forgetPodKey(latest.pod_id);
-      await emitSignal(latest, "hard_stop", "hard_stop", 0, { reason, action });
+      st.pendingStops.delete(latest.pod_id);
+      store.deletePendingStop(latest.pod_id);
+      await emitSignal(latest, "hard_stop", "hard_stop", 0, { reason, action, uptime_seconds: uptimeSeconds });
+      await enqueueBillingSettlement(store.getPod(latest.pod_id) || { ...latest, checkpointed_minor: spent });
       return { ok: true };
     })();
 
@@ -475,25 +557,426 @@ export function createRunpodProxy({
   async function finalizeStop(pod, upBody) {
     if (pod.hard_stopped) return;
     const nested = findPod(upBody, pod.pod_id);
-    const uptime = nested?.runtime?.uptimeInSeconds ?? nested?.uptimeSeconds ?? pod.last_uptime_seconds;
+    const stopMs = nowFn();
+    const wallSeconds = Math.max(0, Math.floor((stopMs - pod.started_at_ms) / 1000));
+    const observed = nested?.runtime?.uptimeInSeconds ?? nested?.uptimeSeconds ?? pod.last_uptime_seconds;
+    const uptime = Math.max(observed || 0, wallSeconds);
     const spent = spendFromUptime({ uptimeSeconds: uptime, costPerHr: pod.cost_per_hr });
+    const actual = Math.max(spent, pod.checkpointed_minor);
     await authz(`/v1/holds/${pod.hold_id}/commit`, {
       method: "POST",
       body: {
-        actual_minor: Math.max(spent, pod.checkpointed_minor),
+        actual_minor: actual,
         settlement_ref: `runpod:${pod.pod_id}`,
         delivery: "delivered",
         hold_token: pod.hold_token
       }
     });
+    store.updateMetering(pod.pod_id, {
+      last_uptime_seconds: uptime,
+      checkpointed_minor: actual,
+      last_metered_at_ms: stopMs
+    });
     store.markHardStopped(pod.pod_id);
-    forgetPodKey(pod.pod_id);
+    st.pendingStops.delete(pod.pod_id);
+    store.deletePendingStop(pod.pod_id);
+    await enqueueBillingSettlement(store.getPod(pod.pod_id) || { ...pod, checkpointed_minor: actual });
+  }
+
+  function rangesOverlap(a0, a1, b0, b1) {
+    return a0 < b1 && b0 < a1;
+  }
+
+  /** Foreign if another tracked pod overlaps [startedAtMs, windowEndMs] (settlement time, not stop). */
+  function overlappingTrackedForeignIds(podId, startedAtMs, windowEndMs) {
+    const foreign = [];
+    const end = windowEndMs ?? nowFn();
+    for (const p of store.listPods()) {
+      if (p.pod_id === podId) continue;
+      const pEnd = p.hard_stopped
+        ? (p.last_metered_at_ms || p.updated_at_ms || end)
+        : nowFn();
+      if (!rangesOverlap(startedAtMs, end, p.started_at_ms, pEnd)) continue;
+      foreign.push(p.pod_id);
+    }
+    return foreign;
+  }
+
+  function mergeForeignIds(existing, extras) {
+    return [...new Set([...(existing || []), ...(extras || [])].filter(Boolean))];
+  }
+
+  function openSettlementPodIds(exceptPodId = null) {
+    return store.listOpenSettlements()
+      .map((s) => s.podId)
+      .filter((id) => id && id !== exceptPodId);
+  }
+
+  /** New launch makes pending balance settlements ambiguous (shared account). */
+  function markPendingSettlementsAmbiguous(newPodId) {
+    const prior = openSettlementPodIds(newPodId);
+    if (!newPodId) return prior;
+    for (const s of store.listOpenSettlements()) {
+      if (s.status !== "pending" && s.status !== "settling") continue;
+      if (s.podId === newPodId) continue;
+      store.updateBillingSettlement(s.settlementId, {
+        foreignPodIds: mergeForeignIds(s.foreignPodIds, [newPodId])
+      });
+    }
+    return prior;
+  }
+
+  const settlementPodId = (row) => row?.podId || row?.podIds?.[0] || null;
+  const receiptDecision = (attr) => (attr.status === "reconciled" ? "billing_true_up" : "billing_unreconciled");
+
+  function noteObservedRemotePods(remotePods, { forPodId = null } = {}) {
+    const running = (remotePods || []).filter((p) => p && p.desiredStatus !== "EXITED");
+    const runningIds = running.map((p) => p.id);
+    for (const pod of store.listActivePods()) {
+      const mine = new Set([pod.pod_id]);
+      const foreign = runningIds.filter((id) => !mine.has(id));
+      if (!foreign.length) continue;
+      const meta = { ...(pod.metadata || {}) };
+      meta.foreign_pod_ids = mergeForeignIds(meta.foreign_pod_ids, foreign);
+      store.updateMetering(pod.pod_id, { metadata_json: JSON.stringify(meta) });
+    }
+    for (const s of store.listOpenSettlements()) {
+      const mine = new Set([s.podId, ...(s.podIds || [])].filter(Boolean));
+      const foreign = runningIds.filter((id) => !mine.has(id));
+      if (!foreign.length) continue;
+      store.updateBillingSettlement(s.settlementId, {
+        foreignPodIds: mergeForeignIds(s.foreignPodIds, foreign)
+      });
+    }
+    if (forPodId) {
+      const pod = store.getPod(forPodId);
+      if (pod) {
+        const meta = { ...(pod.metadata || {}) };
+        meta.foreign_pod_ids = mergeForeignIds(
+          meta.foreign_pod_ids,
+          runningIds.filter((id) => id !== forPodId)
+        );
+        store.updateMetering(forPodId, { metadata_json: JSON.stringify(meta) });
+      }
+    }
+  }
+
+  async function enqueueBillingSettlement(pod) {
+    if (!pod?.pod_id || !pod.session_id) return;
+    if (store.getSettlementByPodId(pod.pod_id)) return; // settle each pod once
+    const stoppedAtMs = nowFn();
+    const meta = pod.metadata || {};
+    const foreign = mergeForeignIds(
+      meta.foreign_pod_ids,
+      overlappingTrackedForeignIds(pod.pod_id, pod.started_at_ms, stoppedAtMs)
+    );
+    store.upsertBillingSettlement({
+      sessionId: pod.session_id,
+      agentId: pod.agent_id,
+      principalId: pod.principal_id,
+      podId: pod.pod_id,
+      podIds: [pod.pod_id],
+      meteredMinor: pod.checkpointed_minor || 0,
+      grantedMinor: pod.granted_minor ?? null,
+      balanceBeforeUsd: meta.balance_before_usd ?? null,
+      startedAtMs: pod.started_at_ms,
+      stoppedAtMs,
+      settleAfterMs: stoppedAtMs + Math.max(0, settlementLagMs),
+      keyDeadlineMs: stoppedAtMs + Math.max(settlementLagMs, settlementKeyDeadlineMs),
+      status: "pending",
+      foreignPodIds: foreign,
+      launchRemoteIds: meta.launch_remote_ids || []
+    });
+  }
+
+  async function processBillingSettlements(userAgent = "purser-settle/0.5") {
+    const due = store.listOpenSettlements({ dueBeforeMs: nowFn() });
+    for (const row of due) {
+      const k = keyForPod(settlementPodId(row) || "") || heldApiKey;
+      await settleOne(row, k, userAgent);
+    }
+  }
+
+  async function releaseClaimToPending(settlementId, extra = {}) {
+    store.updateBillingSettlement(settlementId, { status: "pending", ...extra });
+  }
+
+  async function settleOne(row, key, userAgent) {
+    const claimed = store.claimBillingSettlement(row.settlementId);
+    if (!claimed) return;
+    const priorStatus = claimed.priorStatus;
+    row = { ...row, ...claimed, status: priorStatus, priorStatus };
+
+    try {
+      const finishUnreconciled = async (reason, extra = {}) => {
+        const attr = {
+          status: "unreconciled",
+          providerMinor: extra.providerMinor ?? null,
+          meteredMinor: row.meteredMinor,
+          deltaMinor: extra.deltaMinor ?? null,
+          reason,
+          source: null
+        };
+        store.updateBillingSettlement(row.settlementId, {
+          status: "report_pending",
+          reason: attr.reason,
+          receiptDecision: "billing_unreconciled",
+          providerMinor: attr.providerMinor,
+          deltaMinor: attr.deltaMinor,
+          source: null,
+          ...extra.fields
+        });
+        const posted = await emitSettlementReceipt(row, attr);
+        if (!posted) return;
+        await finalizeSettlement(row, attr);
+      };
+
+      // Durable outbox: retry computed report forever with the same payload (no max-age rewrite).
+      if (priorStatus === "report_pending") {
+        const attr = {
+          status: row.receiptDecision === "billing_unreconciled" ? "unreconciled" : "reconciled",
+          providerMinor: row.providerMinor,
+          meteredMinor: row.meteredMinor,
+          deltaMinor: row.deltaMinor,
+          reason: row.reason,
+          source: row.source
+        };
+        const posted = await emitSettlementReceipt(row, attr);
+        if (!posted) {
+          store.updateBillingSettlement(row.settlementId, { status: "report_pending" });
+          return;
+        }
+        await finalizeSettlement(row, attr);
+        return;
+      }
+
+      // Max age only for still-pending (uncomputed) settlements.
+      if (settlementMaxAgeMs > 0 && nowFn() - row.stoppedAtMs >= settlementMaxAgeMs) {
+        await finishUnreconciled("settlement_max_age");
+        return;
+      }
+
+      if (!key) {
+        if (row.keyDeadlineMs != null && nowFn() >= row.keyDeadlineMs) {
+          await finishUnreconciled("missing_runpod_api_key");
+        } else {
+          await releaseClaimToPending(row.settlementId);
+        }
+        return;
+      }
+
+      let billingTotalUsd = null;
+      let billingApiOk = false;
+      const podId = settlementPodId(row);
+      const billed = await billing.fetchPodCharges({
+        apiKey: key,
+        podIds: [podId].filter(Boolean),
+        startTime: row.startedAtMs - 60_000,
+        endTime: nowFn() + 60_000,
+        bucketSize: "hour",
+        timeoutMs: upstreamTimeoutMs
+      });
+      if (billed.ok) {
+        const validate = billing.validateBillingRecords || validateBillingRecords;
+        const v = validate({
+          records: billed.records || [],
+          podIds: [podId].filter(Boolean),
+          startedAtMs: row.startedAtMs,
+          stoppedAtMs: row.stoppedAtMs
+        });
+        if (v.ok) {
+          billingApiOk = true;
+          billingTotalUsd = v.totalUsd;
+        } else if (v.retry) {
+          await releaseClaimToPending(row.settlementId);
+          return;
+        } else {
+          await finishUnreconciled(v.reason);
+          return;
+        }
+      } else if (billed.timedOut) {
+        await releaseClaimToPending(row.settlementId);
+        return;
+      }
+
+      let balanceAfterUsd = null;
+      const up = await fetchMyselfPods(key, userAgent);
+      if (podsListKnown(up)) {
+        const myself = up.body.data.myself;
+        if (typeof myself.clientBalance === "number") balanceAfterUsd = myself.clientBalance;
+        noteObservedRemotePods(myself.pods, { forPodId: podId });
+        row = { ...row, ...(store.getBillingSettlement(row.settlementId) || {}), priorStatus };
+      } else if (!billingApiOk) {
+        await releaseClaimToPending(row.settlementId);
+        return;
+      }
+
+      const settleNow = nowFn();
+      const overlapForeign = overlappingTrackedForeignIds(podId, row.startedAtMs, settleNow);
+      const foreignPodsObserved = mergeForeignIds(row.foreignPodIds, overlapForeign).length > 0
+        || (row.launchRemoteIds || []).some((id) => id && id !== podId);
+
+      if (foreignPodsObserved && !billingApiOk) {
+        store.updateBillingSettlement(row.settlementId, {
+          foreignPodIds: mergeForeignIds(row.foreignPodIds, overlapForeign)
+        });
+      }
+
+      if (
+        !billingApiOk
+        && !foreignPodsObserved
+        && typeof row.balanceBeforeUsd === "number"
+        && typeof balanceAfterUsd === "number"
+        && Math.abs(row.balanceBeforeUsd - balanceAfterUsd) < 1e-9
+        && row.meteredMinor > 0
+      ) {
+        await releaseClaimToPending(row.settlementId);
+        return;
+      }
+
+      let attr = billing.attributeCharge({
+        meteredMinor: row.meteredMinor,
+        billingTotalUsd,
+        billingApiOk,
+        balanceBeforeUsd: row.balanceBeforeUsd,
+        balanceAfterUsd,
+        foreignPodsObserved
+      });
+
+      if (attr.status === "reconciled") {
+        const check = isImplausibleTrueUp({
+          deltaMinor: attr.deltaMinor,
+          meteredMinor: row.meteredMinor,
+          grantedMinor: row.grantedMinor,
+          maxDeltaRatio: trueUpMaxDeltaRatio,
+          maxDeltaMinor: trueUpMaxDeltaMinor
+        });
+        if (check.implausible) {
+          attr = {
+            status: "unreconciled",
+            providerMinor: attr.providerMinor,
+            meteredMinor: row.meteredMinor,
+            deltaMinor: attr.deltaMinor,
+            reason: check.reason,
+            source: null
+          };
+        }
+      }
+
+      store.updateBillingSettlement(row.settlementId, {
+        status: "report_pending",
+        reason: attr.reason,
+        providerMinor: attr.providerMinor,
+        deltaMinor: attr.deltaMinor,
+        source: attr.source,
+        receiptDecision: receiptDecision(attr),
+        foreignPodIds: mergeForeignIds(row.foreignPodIds, overlapForeign)
+      });
+      const posted = await emitSettlementReceipt(row, attr);
+      if (!posted) return;
+      await finalizeSettlement(row, attr);
+    } finally {
+      const cur = store.getBillingSettlement(row.settlementId);
+      if (cur?.status === "settling") {
+        store.updateBillingSettlement(row.settlementId, {
+          status: priorStatus === "report_pending" ? "report_pending" : "pending"
+        });
+      }
+    }
+  }
+
+  async function finalizeSettlement(row, attr) {
+    store.updateBillingSettlement(row.settlementId, {
+      status: attr.status,
+      reason: attr.reason,
+      providerMinor: attr.providerMinor,
+      deltaMinor: attr.deltaMinor,
+      source: attr.source,
+      receiptDecision: receiptDecision(attr)
+    });
+    const pid = settlementPodId(row);
+    if (pid) forgetPodKey(pid);
+    if (attr.status === "reconciled" && (attr.deltaMinor || 0) > 0) {
+      await enforceAfterTrueUp(row);
+    }
+  }
+
+  async function enforceAfterTrueUp(row) {
+    try {
+      const bud = await authz(
+        `/v1/sessions/${encodeURIComponent(row.sessionId)}/budget?agent_id=${encodeURIComponent(row.agentId)}`
+      );
+      if (!bud.res.ok) return;
+      if (bud.json.budget_state === "hard_stop" || bud.json.budget_exceeded) {
+        for (const p of store.listActivePods({ principalId: row.principalId })) {
+          store.updateMetering(p.pod_id, { budget_state: "hard_stop" });
+          await hardStopPod(p, keyForPod(p.pod_id), "purser-trueup/0.5", "budget_hard_stop_after_true_up");
+        }
+      }
+    } catch { /* fail closed next tick */ }
+  }
+
+  async function emitSettlementReceipt(row, attr) {
+    const decision = receiptDecision(attr);
+    const delta = attr.status === "reconciled" ? Math.max(0, attr.deltaMinor || 0) : 0;
+    const idem = `billing_settle_${row.settlementId}`;
+    const podId = settlementPodId(row);
+    store.updateBillingSettlement(row.settlementId, { reportAttempts: (row.reportAttempts || 0) + 1 });
+    let out;
+    try {
+      out = await authz("/v1/report", {
+        method: "POST",
+        headers: { "Idempotency-Key": idem },
+        body: {
+          idempotency_key: idem,
+          session_id: row.sessionId,
+          agent_id: row.agentId,
+          principal_id: row.principalId,
+          rail: "gpu",
+          payee: "api.runpod.io",
+          actual_minor: delta,
+          asset: "USD",
+          scale: 6,
+          decision,
+          code: attr.reason,
+          settlement_ref: `runpod:billing_true_up:${podId || ""}`,
+          delivery: attr.status === "reconciled" ? "delivered" : "unknown",
+          metadata: {
+            provider_minor: attr.providerMinor,
+            metered_minor: attr.meteredMinor,
+            delta_minor: attr.deltaMinor,
+            source: attr.source,
+            reason: attr.reason,
+            pod_id: podId,
+            balance_blind_spots: ["network_volumes", "serverless"]
+          }
+        }
+      });
+    } catch {
+      return false;
+    }
+    if (!out.res.ok) return false;
+    await emitSignal({
+      pod_id: podId || "none",
+      session_id: row.sessionId,
+      hold_id: null,
+      cost_per_hr: 0
+    }, decision, attr.status === "reconciled" ? "normal" : "warn", null, {
+      provider_minor: attr.providerMinor,
+      metered_minor: attr.meteredMinor,
+      delta_minor: attr.deltaMinor,
+      reason: attr.reason,
+      source: attr.source,
+      pod_ids: row.podIds
+    });
+    return true;
   }
 
   async function fetchMyselfPods(key, userAgent) {
     // Pod.env is [String] on real RunPod — never select subfields. Tag lives in name.
+    // volumeInGb / containerDiskInGb are Int on Pod; spendDetails is account-level storage burn.
     return upstream(key, {
-      query: `{ myself { clientBalance currentSpendPerHr pods { id name desiredStatus costPerHr runtime { uptimeInSeconds } } } }`
+      query: `{ myself { clientBalance currentSpendPerHr spendDetails { localStoragePerHour networkStoragePerHour gpuComputePerHour } pods { id name desiredStatus costPerHr volumeInGb containerDiskInGb runtime { uptimeInSeconds } } } }`
     }, userAgent);
   }
 
@@ -512,13 +995,18 @@ export function createRunpodProxy({
   }
 
   async function trackAdoptedLaunch(pend, podData, key, clientBalanceMinor = null) {
-    const actualHourly = Number(podData.costPerHr) > 0 ? Number(podData.costPerHr) : pend.estimatedHourly;
+    const disks = diskFromPodOrInput(podData, {
+      volumeInGb: pend.volumeInGb, containerDiskInGb: pend.containerDiskInGb
+    });
+    const computeHourly = Number(podData.costPerHr) > 0 ? Number(podData.costPerHr) : pend.estimatedComputeHourly ?? pend.estimatedHourly;
+    const actualHourly = billing.estimateTotalHourlyUsd({
+      costPerHr: computeHourly, ...disks
+    });
     const stopKey = key || pend.key || heldApiKey || "";
     let budgetState = pend.budgetState || "normal";
     let granted = pend.grantedMinor;
 
     if (hourlyCeiling != null && actualHourly > hourlyCeiling) budgetState = "hard_stop";
-
     store.upsertPod({
       pod_id: podData.id,
       hold_id: pend.holdId,
@@ -540,10 +1028,23 @@ export function createRunpodProxy({
         balance_cap_usd: pend.balCap,
         launch_tag: pend.tag,
         gpu_count: pend.gpuCount || 1,
-        adopted_from_lost_response: true
+        adopted_from_lost_response: true,
+        compute_cost_per_hr: computeHourly,
+        storage_cost_per_hr: actualHourly - computeHourly,
+        volume_in_gb: disks.volumeInGb,
+        container_disk_in_gb: disks.containerDiskInGb,
+        balance_before_usd: clientBalanceMinor != null ? clientBalanceMinor / 1_000_000 : pend.balanceBeforeUsd ?? null,
+        launch_remote_ids: pend.launchRemoteIds || [],
+        foreign_pod_ids: (pend.launchRemoteIds || []).filter((id) => id !== podData.id)
       }
     });
     rememberPodKey(podData.id, stopKey);
+    const priorSettlePods = markPendingSettlementsAmbiguous(podData.id);
+    if (priorSettlePods.length) {
+      const meta = { ...(store.getPod(podData.id)?.metadata || {}) };
+      meta.foreign_pod_ids = mergeForeignIds(meta.foreign_pod_ids, priorSettlePods);
+      store.updateMetering(podData.id, { metadata_json: JSON.stringify(meta) });
+    }
     epoch += 1;
     st.dropPending(pend.tag);
 
@@ -628,6 +1129,9 @@ export function createRunpodProxy({
     const runningIds = new Set(
       myself.pods.filter((p) => p && p.desiredStatus !== "EXITED").map((p) => p.id)
     );
+    // Persist any non-owned running pods as foreign for balance attribution.
+    // Other sessions' Purser pods count as foreign even if we tracked them.
+    noteObservedRemotePods(myself.pods);
     for (const pod of store.listActivePods()) {
       if (runningIds.has(pod.pod_id)) continue;
       if (!activeAtStart.has(pod.pod_id)) continue;
@@ -638,6 +1142,8 @@ export function createRunpodProxy({
       runningIds,
       clientBalance: typeof myself.clientBalance === "number" ? myself.clientBalance : null,
       currentSpendPerHr: typeof myself.currentSpendPerHr === "number" ? myself.currentSpendPerHr : 0,
+      spendDetails: myself.spendDetails || null,
+      myself,
       remote: myself.pods,
       up
     };
@@ -704,22 +1210,31 @@ export function createRunpodProxy({
     const input = extractLaunchInput(gqlBody);
     const gpuTypeId = input.gpuTypeId || "default";
     const gpuCount = input.gpuCount || 1;
+    const launchDisks = diskFromPodOrInput({}, input);
     // Client may only shorten wall time — never raise policy max. Non-finite headers ignored.
     const duration = id.maxDurationHeader > 0
       ? Math.min(id.maxDurationHeader, maxDurationSeconds)
       : maxDurationSeconds;
-    // Price table is per-GPU; Pod.costPerHr is whole-pod.
-    const estimatedHourly = estimateHourlyUsd(gpuTypeId, priceTable, maxCostPerHrUsd) * gpuCount;
+    // Price table is per-GPU; Pod.costPerHr is whole-pod compute (disk billed separately).
+    const estimatedComputeHourly = estimateHourlyUsd(gpuTypeId, priceTable, maxCostPerHrUsd) * gpuCount;
+    const estimatedHourly = billing.estimateTotalHourlyUsd({
+      costPerHr: estimatedComputeHourly, ...launchDisks
+    });
     if (hourlyCeiling != null && estimatedHourly > hourlyCeiling) {
       return refuse(403, "over_hourly_rate",
         `Estimated $${estimatedHourly}/hr exceeds maxHourlyRateUsd $${hourlyCeiling}`);
     }
     const policyEstimate = estimateGrantMinor({
-      gpuTypeId, gpuCount, maxDurationSeconds: duration, priceTable, maxCostPerHrUsd
+      gpuTypeId, gpuCount, maxDurationSeconds: duration, priceTable, maxCostPerHrUsd,
+      ...launchDisks
     });
     const estimated = id.estimatedMaxHeader > 0
       ? Math.min(id.estimatedMaxHeader, policyEstimate)
       : policyEstimate;
+    const launchBalanceUsd = typeof rec.clientBalance === "number" ? rec.clientBalance : null;
+    const launchRemoteIds = (rec.remote || [])
+      .filter((p) => p && p.desiredStatus !== "EXITED")
+      .map((p) => p.id);
     const idemKey = `runpod_launch_${crypto.randomBytes(10).toString("hex")}`;
 
     let auth;
@@ -795,7 +1310,10 @@ export function createRunpodProxy({
         st.savePending({
           tag: launchTag, holdId, holdToken, key,
           sessionId: id.sessionId, agentId: id.agentId, principalId: id.principalId,
-          estimatedHourly, gpuTypeId, gpuCount, duration, balCap, balanceFloor,
+          estimatedHourly, estimatedComputeHourly, gpuTypeId, gpuCount, duration, balCap, balanceFloor,
+          volumeInGb: launchDisks.volumeInGb, containerDiskInGb: launchDisks.containerDiskInGb,
+          balanceBeforeUsd: launchBalanceUsd,
+          launchRemoteIds,
           grantedMinor: auth.json.granted_minor,
           budgetState: auth.json.budget_state || "normal",
           cleanMisses: 0, firstCleanMissAtMs: null, createdAtMs: nowFn()
@@ -831,8 +1349,10 @@ export function createRunpodProxy({
       }
     }
 
-    // RunPod costPerHr is pod-total (not per-GPU).
-    const actualHourly = Number(podData.costPerHr) > 0 ? Number(podData.costPerHr) : estimatedHourly;
+    // RunPod costPerHr is whole-pod compute (not per-GPU, not including disk).
+    const disks = diskFromPodOrInput(podData, input);
+    const computeHourly = Number(podData.costPerHr) > 0 ? Number(podData.costPerHr) : estimatedComputeHourly;
+    const actualHourly = billing.estimateTotalHourlyUsd({ costPerHr: computeHourly, ...disks });
 
     const trackPod = (grantedMinor, budgetState = auth.json.budget_state || "normal") => {
       store.upsertPod({
@@ -858,10 +1378,21 @@ export function createRunpodProxy({
           image_name: podData.imageName || input.imageName,
           launch_tag: launchTag,
           gpu_count: gpuCount,
-          adopted_from_lost_response: adopted
+          adopted_from_lost_response: adopted,
+          compute_cost_per_hr: computeHourly,
+          storage_cost_per_hr: actualHourly - computeHourly,
+          volume_in_gb: disks.volumeInGb,
+          container_disk_in_gb: disks.containerDiskInGb,
+          balance_before_usd: launchBalanceUsd,
+          launch_remote_ids: launchRemoteIds,
+          foreign_pod_ids: mergeForeignIds(
+            launchRemoteIds.filter((rid) => rid !== podData.id),
+            openSettlementPodIds(podData.id)
+          )
         }
       });
       rememberPodKey(podData.id, key);
+      markPendingSettlementsAmbiguous(podData.id);
       epoch += 1;
     };
 
@@ -950,7 +1481,7 @@ export function createRunpodProxy({
     let cost = pod.cost_per_hr;
     if (fresh && stopKey) {
       const up = await upstream(stopKey, {
-        query: `query($id: String!) { pod(input: { podId: $id }) { id desiredStatus costPerHr runtime { uptimeInSeconds } } }`,
+        query: `query($id: String!) { pod(input: { podId: $id }) { id desiredStatus costPerHr volumeInGb containerDiskInGb runtime { uptimeInSeconds } } }`,
         variables: { id: pod.pod_id }
       }, userAgent);
       // Non-2xx (incl. 3xx), errors, timeout = UNKNOWN — never finalize.
@@ -963,12 +1494,23 @@ export function createRunpodProxy({
           return;
         }
         uptime = remote.runtime?.uptimeInSeconds ?? remote.uptimeSeconds ?? wallSeconds;
-        cost = Number(remote.costPerHr) > 0 ? Number(remote.costPerHr) : cost;
+        const disks = diskFromPodOrInput(remote, pod.metadata || {});
+        const compute = Number(remote.costPerHr) > 0
+          ? Number(remote.costPerHr)
+          : (pod.metadata?.compute_cost_per_hr ?? cost);
+        cost = billing.estimateTotalHourlyUsd({ costPerHr: compute, ...disks });
         store.updateMetering(pod.pod_id, {
           last_uptime_seconds: uptime,
           cost_per_hr: cost,
           desired_status: remote.desiredStatus || pod.desired_status,
-          last_metered_at_ms: now
+          last_metered_at_ms: now,
+          metadata_json: JSON.stringify({
+            ...(pod.metadata || {}),
+            compute_cost_per_hr: compute,
+            storage_cost_per_hr: cost - compute,
+            volume_in_gb: disks.volumeInGb,
+            container_disk_in_gb: disks.containerDiskInGb
+          })
         });
         pod = store.getPod(pod.pod_id);
       } else if (!(uptime > 0)) {
@@ -1077,6 +1619,7 @@ export function createRunpodProxy({
       const remoteIds = hasPodsList
         ? new Set(myself.pods.filter((p) => p && p.desiredStatus !== "EXITED").map((p) => p.id))
         : null;
+      if (hasPodsList) noteObservedRemotePods(myself.pods);
       for (const pod of store.listActivePods({ sessionId: id.sessionId || undefined })) {
         if (hasPodsList && remoteIds && !remoteIds.has(pod.pod_id)) {
           if (activeAtStart && !activeAtStart.has(pod.pod_id)) continue;
@@ -1125,23 +1668,59 @@ export function createRunpodProxy({
 
   async function applyObservation(pod, remote, key, userAgent, clientBalanceMinor = null) {
     const uptime = remote.runtime?.uptimeInSeconds ?? remote.uptimeSeconds ?? pod.last_uptime_seconds;
-    const cost = Number(remote.costPerHr) > 0 ? Number(remote.costPerHr) : pod.cost_per_hr;
+    const disks = diskFromPodOrInput(remote, pod.metadata || {});
+    const compute = Number(remote.costPerHr) > 0
+      ? Number(remote.costPerHr)
+      : (pod.metadata?.compute_cost_per_hr ?? pod.cost_per_hr);
+    const cost = billing.estimateTotalHourlyUsd({ costPerHr: compute, ...disks });
     store.updateMetering(pod.pod_id, {
       last_uptime_seconds: uptime,
       cost_per_hr: cost,
       desired_status: remote.desiredStatus || pod.desired_status,
-      last_metered_at_ms: nowFn()
+      last_metered_at_ms: nowFn(),
+      metadata_json: JSON.stringify({
+        ...(pod.metadata || {}),
+        compute_cost_per_hr: compute,
+        storage_cost_per_hr: cost - compute,
+        volume_in_gb: disks.volumeInGb,
+        container_disk_in_gb: disks.containerDiskInGb
+      })
     });
     await meterPod(store.getPod(pod.pod_id), key, userAgent, { clientBalanceMinor });
   }
 
+  async function maybeEmitSpendRateDivergence(myself) {
+    const active = store.listActivePods();
+    if (!active.length || !myself) return;
+    const meteredHourly = active.reduce((n, p) => n + (Number(p.cost_per_hr) || 0), 0);
+    const cmp = billing.compareLiveRates(myself, meteredHourly, {
+      absUsd: spendRateDivergeAbsUsd,
+      pct: spendRateDivergePct
+    });
+    if (!cmp.diverge) return;
+    const sample = active[0];
+    const already = store.listSignals({
+      sessionId: sample.session_id, unackedOnly: true, kind: "spend_rate_divergence"
+    });
+    if (already.length) return;
+    await emitSignal(sample, "spend_rate_divergence", sample.budget_state || "warn", null, {
+      metered_hourly: cmp.meteredHourly,
+      provider_hourly: cmp.providerHourly,
+      delta_hourly: cmp.delta,
+      ratio: cmp.ratio,
+      message: "Metered $/hr diverges from provider currentSpendPerHr"
+    });
+  }
+
   async function meterOnce({ runpodKey = "", userAgent = "purser-meter/0.5" } = {}) {
-    return withRunpodLock(async () => {
+    await withRunpodLock(async () => {
       const reconcileKey = runpodKey || st.anyKey();
       let clientBalanceMinor = null;
+      let myself = null;
       if (reconcileKey) {
         const rec = await reconcile(reconcileKey, userAgent, { gen: epoch });
         if (rec.ok && typeof rec.clientBalance === "number") clientBalanceMinor = usdToMinor(rec.clientBalance);
+        if (rec.ok) myself = rec.myself || null;
       }
       await retryPendingStops(userAgent);
       for (const pod of store.listActivePods()) {
@@ -1149,7 +1728,10 @@ export function createRunpodProxy({
           fresh: true, clientBalanceMinor
         });
       }
+      if (myself) await maybeEmitSpendRateDivergence(myself);
     });
+    // Settlement outside the lock; keys bound per pod (never shared anyKey).
+    await processBillingSettlements(userAgent);
   }
 
   async function recover(runpodKey) {
@@ -1343,15 +1925,25 @@ export function createRunpodProxy({
     hasPodApiKey: (podId) => st.keys.has(podId),
     /** Test helper: simulate process restart (in-memory keys wiped; store intact). */
     clearPassThroughKeys: () => st.clearKeys(),
+    /** Test helper: bind or clear a pass-through key for one pod only. */
+    setPodApiKey: (podId, key) => {
+      if (!podId) return;
+      if (key) st.remember(podId, key);
+      else st.keys.delete(podId);
+    },
     adoptKey,
     enforcementStatus,
     pendingStops,
     pendingLaunches,
+    processBillingSettlements,
+    billing,
     estimateGrantMinor: (args) => estimateGrantMinor({ priceTable, maxCostPerHrUsd, maxDurationSeconds, ...args }),
     config: {
-      authorizerUrl, upstreamUrl, maxDurationSeconds, warnRunwayMinutes,
+      authorizerUrl, upstreamUrl, restBaseUrl: resolvedRestBase, maxDurationSeconds, warnRunwayMinutes,
       softStopRunwayMinutes: softMinutes, maxConcurrentPods, hardStopAction, balanceCapUsd,
-      maxHourlyRateUsd: hourlyCeiling, priceTable
+      maxHourlyRateUsd: hourlyCeiling, priceTable, settlementLagMs,
+      settlementKeyDeadlineMs, settlementMaxAgeMs, trueUpMaxDeltaRatio, trueUpMaxDeltaMinor,
+      spendRateDivergeAbsUsd, spendRateDivergePct, upstreamTimeoutMs
     }
   };
 }
